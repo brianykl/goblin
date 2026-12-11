@@ -1,0 +1,10 @@
+target/
+.idea/
+.DS_Store
+
+# Personal notes, learning state and app-specific scenarios: never commit
+private/
+CLAUDE.local.md
+
+# goblin run output
+runs/
