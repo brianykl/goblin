@@ -218,8 +218,8 @@ name = "one_winner"
 responses = { actor = "buyer", status = "2xx", max = 1 }
 
 [steer]
-strategy = "pct"   # pct | random | off
-depth = 2          # ordering constraints the bug needs; 2 covers most check-then-act races
+strategy = "auto"  # auto | defer_writes | random | pct | off
+depth = 2          # pct: ordering constraints the bug needs; 2 covers most check-then-act races
 
 # [faults]
 # latency_ms = [0, 50]

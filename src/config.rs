@@ -160,10 +160,11 @@ impl ProjectCtx {
             extra =
                 load_env_file(&p).with_context(|| format!("loading env_file {}", p.display()))?;
         }
-        let expanded = expand_env(&text, &extra)
+        let expanded = expand_value(raw, &extra)
             .with_context(|| format!("expanding ${{VAR}} in {}", path.display()))?;
-        let project: Project =
-            toml::from_str(&expanded).with_context(|| format!("parsing {}", path.display()))?;
+        let project: Project = expanded
+            .try_into()
+            .with_context(|| format!("parsing {}", path.display()))?;
         let mut names = std::collections::HashSet::new();
         for p in &project.proxies {
             if !names.insert(p.name.clone()) {
@@ -511,8 +512,8 @@ impl Scenario {
     }
 
     pub fn parse(text: &str, ctx: &ProjectCtx) -> Result<Self> {
-        let expanded = expand_env(text, &ctx.env_extra())?;
-        let s: Scenario = toml::from_str(&expanded)?;
+        let raw: toml::Value = toml::from_str(text)?;
+        let s: Scenario = expand_value(raw, &ctx.env_extra())?.try_into()?;
         s.validate(ctx)?;
         Ok(s)
     }
@@ -644,6 +645,26 @@ impl Scenario {
 // Environment expansion
 // ---------------------------------------------------------------------------
 
+/// Expand `${VAR}` in every string value of a parsed TOML document (never in comments or keys).
+pub fn expand_value(v: toml::Value, extra: &BTreeMap<String, String>) -> Result<toml::Value> {
+    Ok(match v {
+        toml::Value::String(s) => toml::Value::String(expand_env(&s, extra)?),
+        toml::Value::Array(a) => toml::Value::Array(
+            a.into_iter()
+                .map(|x| expand_value(x, extra))
+                .collect::<Result<_>>()?,
+        ),
+        toml::Value::Table(t) => {
+            let mut out = toml::map::Map::new();
+            for (k, x) in t {
+                out.insert(k, expand_value(x, extra)?);
+            }
+            toml::Value::Table(out)
+        }
+        other => other,
+    })
+}
+
 /// Expand `${VAR}` and `${VAR:-default}`. `$${` is a literal `${`; any other `$` (SQL
 /// placeholders like `$1`, dollar quoting like `$$`) is left alone.
 pub fn expand_env(text: &str, extra: &BTreeMap<String, String>) -> Result<String> {
@@ -749,6 +770,14 @@ mod tests {
             "${X} $$ body $$ $1"
         );
         assert!(expand_env("${GOBLIN_TEST_UNSET}", &extra).is_err());
+    }
+
+    #[test]
+    fn comments_are_not_expanded() {
+        let v: toml::Value =
+            toml::from_str("# uses ${NOPE_GOBLIN}\na = \"${GOBLIN_UNSET_X:-ok}\"\n").unwrap();
+        let e = expand_value(v, &BTreeMap::new()).unwrap();
+        assert_eq!(e["a"].as_str(), Some("ok"));
     }
 
     #[test]
