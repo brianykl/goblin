@@ -312,13 +312,14 @@ async fn pg_server_to_client(
             out.extend_from_slice(&f.raw);
             // A reply completes the oldest step that ended with Flush. ReadyForQuery
             // completes any that got no reply of their own.
+            // Only this task decrements `flushes`, so load-then-subtract cannot underflow.
             let flushed = if is_ready {
                 shared.flushes.swap(0, Ordering::AcqRel)
+            } else if shared.flushes.load(Ordering::Acquire) > 0 {
+                shared.flushes.fetch_sub(1, Ordering::AcqRel);
+                1
             } else {
-                shared
-                    .flushes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                    .map_or(0, |_| 1)
+                0
             };
             if flushed > 0 {
                 // Deliver what the client is waiting for before releasing anyone else.
