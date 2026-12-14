@@ -97,6 +97,7 @@ pub async fn run_campaign(
     let mut last: Option<Report> = None;
     let mut done = 0;
     let batch = runner::timestamp();
+    let focus = report::focus_tables(&scn);
     for i in 0..args.runs.max(1) {
         let seed = start_seed.wrapping_add(i as u64);
         let plan = Plan {
@@ -125,9 +126,9 @@ pub async fn run_campaign(
         let keep = bad || i + 1 == args.runs.max(1);
         let rep = if keep {
             runner::save_run(&dir, &plan, &res)?;
-            report::build(&scn.name, &res, &rel(&runner.ctx, &dir))
+            report::build(&scn.name, &res, &rel(&runner.ctx, &dir), &focus)
         } else {
-            report::build(&scn.name, &res, "")
+            report::build(&scn.name, &res, "", &focus)
         };
         match res.status {
             Status::InvariantViolated => {

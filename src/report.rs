@@ -55,7 +55,39 @@ impl From<&Violation> for ViolationSummary {
     }
 }
 
-pub fn build(scenario: &str, r: &RunResult, run_dir: &str) -> Report {
+/// Table names an invariant's SQL reads (after FROM / JOIN), lowercased, without schema.
+pub fn focus_tables(scn: &crate::config::Scenario) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for inv in &scn.invariants {
+        let Some(sql) = &inv.sql else { continue };
+        let lower = sql.to_ascii_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
+            .filter(|w| !w.is_empty())
+            .collect();
+        for w in words.windows(2) {
+            if matches!(w[0], "from" | "join" | "into" | "update") {
+                let name = w[1]
+                    .trim_matches('"')
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_string();
+                if name.len() > 1
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !out.contains(&name)
+                    && name != "select"
+                {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn build(scenario: &str, r: &RunResult, run_dir: &str, focus: &[String]) -> Report {
     let mut requests: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for o in &r.outcomes {
         let key = format!("{} {}", o.actor, o.label);
@@ -92,7 +124,7 @@ pub fn build(scenario: &str, r: &RunResult, run_dir: &str) -> Report {
             faults: r.stats.faults,
             strategy: r.stats.strategy,
         },
-        interleaving: interleaving(&r.history, 14),
+        interleaving: interleaving(&r.history, 14, focus),
         warnings: r.warnings.clone(),
         run_dir: run_dir.into(),
         next,
@@ -110,14 +142,92 @@ fn is_noise(sql: &str) -> bool {
         || s.starts_with("deallocate")
         || s.contains("pg_catalog")
         || s.contains("information_schema")
+        || s.contains("from pg_type")
+        || s.contains("typname")
+}
+
+fn first_word(sql: &str) -> String {
+    sql.trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn is_tx_control(sql: &str) -> bool {
+    matches!(
+        first_word(sql).as_str(),
+        "begin" | "start" | "commit" | "end" | "rollback" | "abort"
+    )
+}
+
+fn is_tx_end(sql: &str) -> bool {
+    matches!(
+        first_word(sql).as_str(),
+        "commit" | "end" | "rollback" | "abort"
+    )
+}
+
+/// Does this statement mention one of the focus tables (as a whole word)?
+fn mentions(sql: &str, tables: &[String]) -> bool {
+    let s = sql.to_ascii_lowercase();
+    tables.iter().any(|t| {
+        s.match_indices(t.as_str()).any(|(i, _)| {
+            let before = s[..i].chars().next_back();
+            let after = s[i + t.len()..].chars().next();
+            let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            !ident(before) && !ident(after)
+        })
+    })
 }
 
 /// The steered statements, in the order the database received them, with the moments
-/// goblin made a real choice marked.
-pub fn interleaving(history: &[Stamped], max: usize) -> Vec<String> {
+/// goblin made a real choice marked. When `focus` names tables (from the invariants) and some
+/// statements touch them, only those statements are shown: that is where the race is.
+pub fn interleaving(history: &[Stamped], max: usize, focus: &[String]) -> Vec<String> {
+    let use_focus = !focus.is_empty()
+        && history
+            .iter()
+            .any(|e| matches!(&e.event, Event::Step { sql, .. } if mentions(sql, focus)));
+    // In focus mode, keep a connection's transaction boundaries (BEGIN/COMMIT/ROLLBACK) from
+    // its first focus statement through the first COMMIT/ROLLBACK after its last one: whether
+    // a write was committed before another connection read is often the whole story.
+    let mut keep_tx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    if use_focus {
+        let steps: Vec<(usize, u64, &str)> = history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match &e.event {
+                Event::Step { conn, sql, .. } => Some((i, *conn, sql.as_str())),
+                _ => None,
+            })
+            .collect();
+        let conns: std::collections::BTreeSet<u64> = steps
+            .iter()
+            .filter(|s| mentions(s.2, focus))
+            .map(|s| s.1)
+            .collect();
+        for c in conns {
+            let mine: Vec<&(usize, u64, &str)> = steps.iter().filter(|s| s.1 == c).collect();
+            let first = mine.iter().position(|s| mentions(s.2, focus)).unwrap();
+            let last = mine.iter().rposition(|s| mentions(s.2, focus)).unwrap();
+            // The BEGIN just before the first focus statement.
+            if let Some(b) = mine[..first].iter().rposition(|s| is_tx_control(s.2)) {
+                keep_tx.insert(mine[b].0);
+            }
+            for s in &mine[first..=last] {
+                if is_tx_control(s.2) {
+                    keep_tx.insert(s.0);
+                }
+            }
+            if let Some(s) = mine[last + 1..].iter().find(|s| is_tx_end(s.2)) {
+                keep_tx.insert(s.0);
+            }
+        }
+    }
     let mut lines = vec![];
     let mut first_contended: Option<usize> = None;
-    for e in history {
+    for (idx, e) in history.iter().enumerate() {
         if let Event::Step {
             conn,
             sql,
@@ -130,6 +240,9 @@ pub fn interleaving(history: &[Stamped], max: usize) -> Vec<String> {
                 continue;
             }
             if is_noise(sql) && fault.is_none() {
+                continue;
+            }
+            if use_focus && !mentions(sql, focus) && fault.is_none() && !keep_tx.contains(&idx) {
                 continue;
             }
             let mut line = format!("c{conn}: {}", compact_sql(sql, 72));
@@ -205,4 +318,35 @@ pub fn render_human(r: &Report) -> String {
         s.push_str(&format!("  {k}: {v}\n"));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_from_invariants() {
+        let ctx = crate::config::ProjectCtx {
+            project: {
+                let mut p = crate::config::Project::default();
+                p.db.url = Some("postgres://x".into());
+                p
+            },
+            root: ".".into(),
+            found: true,
+        };
+        let s = crate::config::Scenario::parse(
+            "name='x'\n[[actor]]\nname='a'\n[[actor.step]]\nexec='true'\n[[invariant]]\nname='i'\nsql='select * from shop.links u join link_visits v on true where (select 1 from \"Orders\")'\n",
+            &ctx,
+        )
+        .unwrap();
+        let f = focus_tables(&s);
+        assert!(f.contains(&"links".to_string()));
+        assert!(f.contains(&"link_visits".to_string()));
+        assert!(mentions("UPDATE shop.links SET views = 3", &f));
+        assert!(!mentions(
+            "select * from links_archive",
+            &["links".to_string()]
+        ));
+    }
 }

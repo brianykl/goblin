@@ -48,6 +48,8 @@ Measured on [`examples/buggy-shop`](examples/buggy-shop) (FastAPI + psycopg pool
 
 Without steering, the race only shows up when the two requests happen to overlap. With steering, goblin makes them overlap and then picks the losing order.
 
+On a real production Python/Postgres codebase (Falcon + psycopg 3, ~20 statements per request), goblin found a double-submit check-then-act bug (two reservations for one user) in 30/30 seeds with `defer_writes`, against roughly 1 in 4 with timing luck alone. It also found a lost-update counter. Wide races like that counter show up without steering too; steering matters for the narrow ones.
+
 ## Quick start (example app)
 
 Needs Docker, [uv](https://docs.astral.sh/uv/) and Rust.

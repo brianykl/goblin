@@ -490,7 +490,7 @@ pub struct ResponseCheck {
     /// Step index within the actor (default: all steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<usize>,
-    /// `2xx`, `4xx`, `5xx`, `ok` (exec exit 0 / 2xx), `error`, or an exact code like `201`.
+    /// `2xx`, `3xx`, `4xx`, `5xx`, `ok` (2xx/3xx or exec exit 0), `error`, or an exact code like `201`.
     #[serde(default = "default_status_class")]
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -122,6 +122,8 @@ struct ConnState {
     released_at: Option<Instant>,
     last_activity: Option<Instant>,
     in_tx: bool,
+    /// The current transaction has written something (so its COMMIT publishes writes).
+    dirty: bool,
 }
 
 struct ActiveRun {
@@ -261,6 +263,9 @@ impl Core {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.outstanding = c.outstanding.saturating_sub(1);
             c.in_tx = status != b'I';
+            if !c.in_tx {
+                c.dirty = false;
+            }
             c.last_activity = Some(now);
         }
     }
@@ -424,11 +429,15 @@ impl Core {
                     .unwrap(),
                 Strategy::Random => eligible[run.sched_rng.gen_range(0..eligible.len())],
                 Strategy::DeferWrites => {
-                    let reads: Vec<usize> = eligible
-                        .iter()
-                        .copied()
-                        .filter(|&i| !is_write(&self.pending[i].sql))
-                        .collect();
+                    let conns = &self.conns;
+                    let pending = &self.pending;
+                    let writes = |i: usize| {
+                        let p = &pending[i];
+                        let dirty = conns.get(&p.conn).is_some_and(|c| c.dirty);
+                        publishes_writes(&p.sql, dirty)
+                    };
+                    let reads: Vec<usize> =
+                        eligible.iter().copied().filter(|&i| !writes(i)).collect();
                     let pool = if reads.is_empty() { &eligible } else { &reads };
                     pool[run.sched_rng.gen_range(0..pool.len())]
                 }
@@ -464,6 +473,7 @@ impl Core {
             run.stats.faults += 1;
         }
         let contended_now = !contenders.is_empty();
+        let writes = is_write(&p.sql) && !is_tx_end(&p.sql);
         run.history.push(Event::Step {
             target: c.target.clone(),
             conn: p.conn,
@@ -476,6 +486,9 @@ impl Core {
         c.outstanding += p.expects_ready;
         c.released_at = Some(now);
         c.last_activity = Some(now);
+        if writes {
+            c.dirty = true;
+        }
         // PCT priority change point: the connection that just ran drops to the bottom.
         // Change points are counted over contended decisions (where another connection was
         // waiting), so `k` is the number of real choices rather than every statement.
@@ -497,6 +510,31 @@ impl Core {
     #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+}
+
+fn first_word(sql: &str) -> String {
+    sql.trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn is_tx_end(sql: &str) -> bool {
+    matches!(
+        first_word(sql).as_str(),
+        "commit" | "end" | "rollback" | "abort"
+    )
+}
+
+/// Would releasing this statement make writes visible or take locks? A COMMIT only counts
+/// when its transaction wrote something; a ROLLBACK never does.
+fn publishes_writes(sql: &str, dirty: bool) -> bool {
+    match first_word(sql).as_str() {
+        "commit" | "end" => dirty,
+        "rollback" | "abort" => false,
+        _ => is_write(sql),
     }
 }
 
@@ -835,6 +873,14 @@ mod tests {
         assert!(is_write(
             "with x as (delete from t returning *) select * from x"
         ));
+    }
+
+    #[test]
+    fn clean_commit_is_not_a_write() {
+        assert!(!publishes_writes("COMMIT", false));
+        assert!(publishes_writes("COMMIT", true));
+        assert!(!publishes_writes("ROLLBACK", true));
+        assert!(publishes_writes("insert into t values (1)", false));
     }
 
     #[test]

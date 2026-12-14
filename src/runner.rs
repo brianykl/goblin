@@ -227,11 +227,20 @@ impl Runner {
             .map(|p| p.name.as_str())
             .collect();
         if scn.steer.strategy != Strategy::Off && !pg_proxies.is_empty() && stats.steps == 0 {
-            warnings.push(format!(
-                "no database statements passed through goblin during the workload: the app is not connected to the proxy ({}). Point its database host/port at {}",
-                pg_proxies.join(", "),
-                self.engine.proxies.iter().filter(|p| p.kind == ProxyKind::Postgres).map(|p| p.listen.as_str()).collect::<Vec<_>>().join(", ")
-            ));
+            let open = self.engine.stats.open_conns.load(Ordering::Relaxed);
+            let listen = self
+                .engine
+                .proxies
+                .iter()
+                .filter(|p| p.kind == ProxyKind::Postgres)
+                .map(|p| p.listen.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            warnings.push(if open > 0 {
+                format!("the app is connected to goblin ({open} open connections) but these requests sent no SQL during the workload (cached responses? work done by another service?), so there was nothing to steer")
+            } else {
+                format!("no database statements passed through goblin and no app connections are open: point the app's database host/port at {listen} ({})", pg_proxies.join(", "))
+            });
         } else if scn.steer.strategy != Strategy::Off
             && stats.steered_steps > 0
             && stats.contended == 0

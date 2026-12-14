@@ -22,7 +22,7 @@ pub struct Outcome {
     /// HTTP status or exec exit code of the final attempt.
     pub status: Option<i64>,
     pub error: Option<String>,
-    /// HTTP 2xx, or exec exit code 0.
+    /// HTTP 2xx or 3xx, or exec exit code 0.
     pub ok: bool,
     pub is_http: bool,
 }
@@ -40,6 +40,8 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(64)
+        // A test tool reports redirects; it does not follow them.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building http client")
 }
@@ -292,7 +294,7 @@ async fn run_step(
         let is_http = step.http.is_some();
         let ok = a.error.is_none()
             && match a.status {
-                Some(s) if is_http => (200..300).contains(&s),
+                Some(s) if is_http => (200..400).contains(&s),
                 Some(s) => s == 0,
                 None => false,
             };

@@ -87,7 +87,7 @@ active_window_ms = 0     # >0: also hold while another connection was active thi
 targets = ["postgres"]   # proxies to steer; default: all postgres proxies
 ```
 
-- **defer_writes**: when reads and writes are both waiting, reads go first. Finds check-then-act races (oversell, lost update, write skew) quickly.
+- **defer_writes**: when reads and writes are both waiting, reads go first. A `COMMIT` counts as a write only if its transaction wrote something. Finds check-then-act races (oversell, double insert, lost update, write skew) quickly.
 - **random**: uniform choice among waiting connections at each step.
 - **pct**: Probabilistic Concurrency Testing. Each connection gets a random priority; at `depth − 1` random contended steps the running connection drops to the lowest priority. A bug needing `d` orderings is found with probability ≥ 1/(n·k^(d−1)) per run.
 - **auto**: picks per run from the seed (half `defer_writes`, a quarter each `random` and `pct`).
@@ -127,7 +127,7 @@ name = "one_winner"
 responses = { actor = "buyer", step = 0, status = "2xx", max = 1, min = 1 }
 ```
 
-`status` is `2xx`/`3xx`/`4xx`/`5xx`, `ok` (2xx or exit 0), `error`, `timeout`, or an exact code.
+`status` is `2xx`/`3xx`/`4xx`/`5xx`, `ok` (2xx/3xx or exit 0), `error`, `timeout`, or an exact code.
 
 Good invariants for common bugs:
 

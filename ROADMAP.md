@@ -9,7 +9,7 @@
 ## Current status
 
 - **v0.1 MVP built (2026-12-13).** Postgres-aware proxy with statement steering (`defer_writes`, `random`, `pct`, `auto`), seeded faults (latency, reset, lost commit ack), HTTP/exec workloads, SQL and response invariants, multi-seed runs, replay with reproduction rates, shrinking, `goblin up` daemon, `doctor`, `init`, MCP server, `examples/buggy-shop`.
-- **Measured:** buggy-shop oversell found in 65/100 seeds with `auto` vs 19/100 without steering; the fixed endpoint passes 100/100; an 8-buyer faulted failure shrinks to 2 buyers in 53 runs.
+- **Measured:** buggy-shop oversell found in 65/100 seeds with `auto` vs 19/100 without steering; the fixed endpoint passes 100/100; an 8-buyer faulted failure shrinks to 2 buyers in 53 runs. On a real Python/Postgres app, a double-submit race was found 30/30 with `defer_writes` vs ~1 in 4 unsteered.
 - **Next:** try it on more real stacks; container faults (M9); HTTP-aware faults for third-party mocks; Elle-style history checks; publish to crates.io.
 
 ---
