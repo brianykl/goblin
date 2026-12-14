@@ -507,6 +507,27 @@ mod pg_tests {
     }
 
     #[tokio::test]
+    async fn pipelined_statements_on_one_connection() {
+        // tokio-postgres pipelines concurrent queries on one connection: several Syncs can
+        // arrive in one read, and only the oldest step of a connection may be released.
+        let Some((url, up)) = upstream() else { return };
+        let (engine, listen) = engine(&up).await;
+        let a = connect(&via(&url, &listen)).await;
+        let b = connect(&via(&url, &listen)).await;
+        engine
+            .sched
+            .begin(plan(Strategy::Random, Faults::default()), History::new());
+        engine.sched.inflight.store(2, Ordering::Relaxed);
+        async fn q(c: &tokio_postgres::Client, n: i32) -> i32 {
+            c.query_one("select $1::int", &[&n]).await.unwrap().get(0)
+        }
+        let (x, y, z, w) = tokio::join!(q(&a, 1), q(&a, 2), q(&b, 3), q(&a, 4));
+        assert_eq!((x, y, z, w), (1, 2, 3, 4));
+        let stats = engine.sched.end().await;
+        assert!(stats.steered_steps >= 4, "{stats:?}");
+    }
+
+    #[tokio::test]
     async fn lost_commit_lands_but_client_errors() {
         let Some((url, up)) = upstream() else { return };
         let direct = connect(&url).await;

@@ -338,3 +338,50 @@ async fn call_remote(addr: &str, req: &Request, progress: &Progress) -> Result<V
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Project;
+
+    fn ctx(root: &Path, control: &str) -> ProjectCtx {
+        let mut project = Project::default();
+        project.control.listen = control.into();
+        ProjectCtx {
+            project,
+            root: root.to_path_buf(),
+            found: true,
+        }
+    }
+
+    fn free_port() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn clients_find_the_host_and_other_projects_are_refused() {
+        let control = free_port();
+        let here = std::env::temp_dir();
+        let _host = Host::start(&ctx(&here, &control)).await.unwrap();
+        let status = remote_status(&ctx(&here, &control)).await.unwrap().unwrap();
+        assert_eq!(status.pid, std::process::id());
+
+        let elsewhere = std::env::current_dir().unwrap();
+        let err = remote_status(&ctx(&elsewhere, &control))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("serves"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn no_host_means_none() {
+        let control = free_port();
+        assert!(
+            remote_status(&ctx(Path::new("."), &control))
+                .await
+                .is_none()
+        );
+    }
+}
