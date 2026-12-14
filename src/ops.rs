@@ -3,7 +3,6 @@
 
 use crate::config::{ProjectCtx, Scenario, Strategy};
 use crate::db::Db;
-use crate::history::Event;
 use crate::report::{self, Report};
 use crate::runner::{self, Plan, RunResult, Runner, Status};
 use crate::template::Vars;
@@ -537,136 +536,20 @@ pub async fn check(ctx: &ProjectCtx, scenario: &Path, vars: &Vars) -> Result<Che
     })
 }
 
-/// A readable timeline of a run: requests, the statements goblin released, faults, verdicts.
+/// A readable timeline of a saved run.
 pub fn explain(dir: &Path, max_lines: usize) -> Result<String> {
     let plan = runner::load_plan(dir)?;
     let history = runner::load_history(dir)?;
     let result: Option<RunResult> = std::fs::read_to_string(dir.join("result.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
-    let mut out = String::new();
-    out.push_str(&format!(
-        "scenario {} seed {}: {}\n",
-        plan.scenario.name,
-        plan.seed,
-        describe(&plan.scenario)
-    ));
-    if let Some(r) = &result {
-        for v in &r.violations {
-            out.push_str(&format!("VIOLATION {}: {}\n", v.invariant, v.detail));
-        }
-    }
-    out.push_str("\ntimeline (ms since start):\n");
-    let mut lines = vec![];
-    for e in &history {
-        let line = match &e.event {
-            Event::ReqStart {
-                actor,
-                inst,
-                label,
-                attempt,
-                ..
-            } => {
-                let retry = if *attempt > 1 {
-                    format!(" (retry {})", attempt - 1)
-                } else {
-                    String::new()
-                };
-                format!("{:>6}  {actor}#{inst} → {label}{retry}", e.t)
-            }
-            Event::ReqEnd {
-                actor,
-                inst,
-                status,
-                error,
-                body,
-                ms,
-                ..
-            } => {
-                let st = error
-                    .clone()
-                    .unwrap_or_else(|| status.map(|s| s.to_string()).unwrap_or_default());
-                let body = if body.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", crate::sql::compact(body, 60))
-                };
-                format!("{:>6}  {actor}#{inst} ← {st} in {ms}ms{body}", e.t)
-            }
-            Event::Step {
-                conn,
-                sql,
-                held_ms,
-                contenders,
-                fault,
-                target,
-                ..
-            } => {
-                if sql.is_empty() && fault.is_none() {
-                    continue;
-                }
-                let mut l = format!("{:>6}    db c{conn}: {}", e.t, crate::sql::compact(sql, 80));
-                if sql.is_empty() {
-                    l = format!("{:>6}    {target} c{conn}", e.t);
-                }
-                if !contenders.is_empty() {
-                    let o: Vec<String> = contenders.iter().map(|c| format!("c{c}")).collect();
-                    l.push_str(&format!(
-                        "   [held {held_ms}ms; chosen over {}]",
-                        o.join(",")
-                    ));
-                }
-                if let Some(f) = fault {
-                    l.push_str(&format!("   [FAULT {f}]"));
-                }
-                l
-            }
-            Event::Invariant { name, ok, detail } => {
-                format!(
-                    "{:>6}  invariant {name}: {}{}",
-                    e.t,
-                    if *ok { "ok" } else { "VIOLATED" },
-                    detail
-                        .as_ref()
-                        .map(|d| format!(" ({d})"))
-                        .unwrap_or_default()
-                )
-            }
-            Event::Warning { message } => format!("{:>6}  warning: {message}", e.t),
-            _ => continue,
-        };
-        lines.push(line);
-    }
-    let n = lines.len();
-    if n > max_lines {
-        // Keep the head and the tail; the tail has the verdicts.
-        let head = max_lines * 2 / 3;
-        let tail = max_lines - head;
-        for l in &lines[..head] {
-            out.push_str(l);
-            out.push('\n');
-        }
-        out.push_str(&format!(
-            "   … {} lines omitted (full history: {}/history.jsonl)\n",
-            n - max_lines,
-            dir.display()
-        ));
-        for l in &lines[n - tail..] {
-            out.push_str(l);
-            out.push('\n');
-        }
-    } else {
-        for l in &lines {
-            out.push_str(l);
-            out.push('\n');
-        }
-    }
-    out.push_str(
-        "\nreading this: `db cN` lines are statements in the order the database received them. \
-\"chosen over\" marks where goblin picked one connection while others waited; a check-then-act race shows up as \
-two connections reading before either writes.\n",
-    );
-    Ok(out)
+    Ok(report::timeline(
+        &plan,
+        &history,
+        result.as_ref(),
+        &dir.join("history.jsonl").display().to_string(),
+        max_lines,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
