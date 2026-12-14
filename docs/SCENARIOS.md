@@ -1,6 +1,6 @@
 # Scenario reference
 
-A scenario says who does what concurrently, how goblin steers and faults the traffic, and which invariants must hold. Files live in `scenarios/` next to `goblin.toml`. `goblin validate <file>` checks one without running it.
+A scenario says who does what concurrently, how goblin steers and faults the traffic, and which invariants must hold. Files live in `scenarios/` next to `goblin.toml`. `goblin scenarios` loads and validates all of them; `goblin run <name>` runs `scenarios/<name>.toml`.
 
 ```toml
 name = "buy_race"                 # required
@@ -15,7 +15,7 @@ Strings may contain `{{name}}`. Variables come from:
 
 | Source | Variables |
 |---|---|
-| Built in | `seed`, `run` (unique per run), and per actor instance: `actor`, `i` (index within the actor), `n` (global index), `token` (seeded hex), `uuid` (seeded UUID v4) |
+| Built in | `seed`, `run` (unique per run), and per actor instance: `actor`, `i` (index within the actor), `n` (global index), `token` (random hex), `uuid` (random UUID v4). `token`, `uuid` and `run` are fresh every run, including replays, so the app never sees a replayed request as a duplicate. |
 | `vars = {...}` | constants |
 | `[[setup]]` | SQL: the columns of the first row returned. HTTP: `capture` JSON pointers. exec: `KEY=VALUE` lines on stdout |
 | step `capture` | JSON pointers into that step's response, available to later steps of the same actor instance |
@@ -43,7 +43,7 @@ capture = { item_id = "/id" }
 exec = "./scripts/seed.sh"       # prints ITEM_ID=42 → {{ITEM_ID}}
 ```
 
-Setup traffic is not steered. Create fresh rows per run (use `{{seed}}` or `{{run}}` in names) so runs don't interfere.
+Setup traffic is not steered. Create fresh rows per run (use `{{run}}` in names and keys) so runs don't interfere. Don't use `{{seed}}` for that: replay and shrink re-run the same seed.
 
 ## `[[actor]]`
 
@@ -79,8 +79,7 @@ settle_ms = 0               # wait before invariants (async workers)
 
 ```toml
 [steer]
-strategy = "auto"        # auto | defer_writes | random | pct | off
-depth = 2                # pct: ordering constraints the bug needs
+strategy = "auto"        # auto | defer_writes | random | off
 gather_ms = 25           # max hold for a lone statement while a competitor may come
 stuck_ms = 150           # a released statement slower than this is presumed blocked (lock)
 active_window_ms = 0     # >0: also hold while another connection was active this recently
@@ -88,9 +87,8 @@ targets = ["postgres"]   # proxies to steer; default: all postgres proxies
 ```
 
 - **defer_writes**: when reads and writes are both waiting, reads go first. A `COMMIT` counts as a write only if its transaction wrote something. Finds check-then-act races (oversell, double insert, lost update, write skew) quickly.
-- **random**: uniform choice among waiting connections at each step.
-- **pct**: Probabilistic Concurrency Testing. Each connection gets a random priority; at `depth − 1` random contended steps the running connection drops to the lowest priority. A bug needing `d` orderings is found with probability ≥ 1/(n·k^(d−1)) per run.
-- **auto**: picks per run from the seed (half `defer_writes`, a quarter each `random` and `pct`).
+- **random**: uniform choice among waiting connections at each step. Reaches orders `defer_writes` never tries, such as a write landing between two reads of another transaction.
+- **auto** (default): picks per seed, `defer_writes` three times in four, otherwise `random`. `shrink` pins whichever one failed.
 - **off**: pass-through; useful as a baseline.
 
 ## `[faults]`
@@ -99,12 +97,12 @@ targets = ["postgres"]   # proxies to steer; default: all postgres proxies
 [faults]
 latency_ms = [0, 50]            # seeded delay before forwarding a statement (or tcp chunk)
 latency_probability = 0.3       # default 1.0 when latency_ms is set
-reset_probability = 0.01        # close the connection instead of forwarding
-lost_commit_probability = 0.2   # postgres: COMMIT lands, the app never hears back
+reset_probability = 0.01        # reset the connection (TCP RST) instead of forwarding
+lost_commit_probability = 0.2   # postgres: COMMIT (or autocommit write) lands, the app never hears back
 targets = ["postgres", "redis"] # default: all proxies
 ```
 
-Fault decisions come from their own seeded stream, so adding a fault doesn't change the steering decisions.
+Fault decisions come from their own seeded stream, so adding a fault doesn't change the steering decisions. Each decision draws the same amount of randomness, but which statement receives the n-th decision still depends on arrival order, so fault placement reproduces only as well as the interleaving does.
 
 ## `[[invariant]]`
 

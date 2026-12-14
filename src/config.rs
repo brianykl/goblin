@@ -116,6 +116,22 @@ impl ProjectCtx {
         self.root.join("scenarios")
     }
 
+    /// A scenario given as a path, or as a name in scenarios/ (`buy_race`).
+    pub fn resolve_scenario(&self, given: &Path) -> Result<PathBuf> {
+        if given.exists() {
+            return Ok(given.to_path_buf());
+        }
+        let by_name = self.scenarios_dir().join(given).with_extension("toml");
+        if by_name.exists() {
+            return Ok(by_name);
+        }
+        bail!(
+            "no scenario {} (looked for that path and {})",
+            given.display(),
+            by_name.display()
+        )
+    }
+
     /// Find goblin.toml by walking up from `start`.
     pub fn discover(start: &Path) -> Result<Self> {
         let start = if start.is_file() {
@@ -299,7 +315,7 @@ impl Step {
             return format!("{} {}", h.method.to_uppercase(), h.path);
         }
         if let Some(e) = &self.exec {
-            return format!("exec {}", crate::pgwire::compact_sql(e, 40));
+            return format!("exec {}", crate::sql::compact(e, 40));
         }
         format!("step {index}")
     }
@@ -359,16 +375,13 @@ fn default_run_timeout() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
-    /// Each run picks a strategy from the seed: `defer_writes` half the time, `random` and
-    /// `pct` a quarter each.
+    /// Each run picks a strategy from the seed: `defer_writes` three times in four,
+    /// otherwise `random`.
     Auto,
     /// When reads and writes are both waiting, let the reads go first (random among them).
     /// Holding writes back as long as possible lets every transaction read the old state:
     /// the interleaving behind oversells, lost updates and write skew.
     DeferWrites,
-    /// Probabilistic Concurrency Testing (Burckhardt et al. 2010): random connection
-    /// priorities plus `depth - 1` random priority-change points.
-    Pct,
     /// Pick a random waiting connection at every step.
     Random,
     /// Plain pass-through; no steering.
@@ -380,7 +393,6 @@ impl Strategy {
         match self {
             Strategy::Auto => "auto",
             Strategy::DeferWrites => "defer_writes",
-            Strategy::Pct => "pct",
             Strategy::Random => "random",
             Strategy::Off => "off",
         }
@@ -392,10 +404,6 @@ impl Strategy {
 pub struct Steer {
     #[serde(default = "default_strategy")]
     pub strategy: Strategy,
-    /// PCT bug depth: how many ordering constraints the bug needs. 2 covers most
-    /// check-then-act races.
-    #[serde(default = "default_depth")]
-    pub depth: u32,
     /// How long a statement may be held while waiting for a competing connection.
     #[serde(default = "default_gather")]
     pub gather_ms: u64,
@@ -417,7 +425,6 @@ impl Default for Steer {
     fn default() -> Self {
         Self {
             strategy: default_strategy(),
-            depth: default_depth(),
             gather_ms: default_gather(),
             stuck_ms: default_stuck(),
             active_window_ms: default_active(),
@@ -428,9 +435,6 @@ impl Default for Steer {
 
 fn default_strategy() -> Strategy {
     Strategy::Auto
-}
-fn default_depth() -> u32 {
-    2
 }
 fn default_gather() -> u64 {
     25
@@ -454,8 +458,9 @@ pub struct Faults {
     /// Chance of resetting the connection instead of forwarding a statement/chunk.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reset_probability: f64,
-    /// Postgres only: chance that a COMMIT reaches the database but its acknowledgement
-    /// is dropped and the client connection is cut ("ambiguous commit").
+    /// Postgres only: chance that a COMMIT (or a write outside a transaction) reaches the
+    /// database but its acknowledgement is dropped and the client connection is cut
+    /// ("ambiguous commit").
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lost_commit_probability: f64,
     /// Proxy names to fault. Default: all.
@@ -597,9 +602,6 @@ impl Scenario {
                 "scenario {:?} has no [[invariant]]: without one goblin cannot tell a bug from a pass",
                 self.name
             );
-        }
-        if self.steer.depth == 0 {
-            bail!("steer.depth must be >= 1");
         }
         if self.schedule.start_jitter_ms[0] > self.schedule.start_jitter_ms[1] {
             bail!("schedule.start_jitter_ms must be [low, high]");

@@ -313,26 +313,32 @@ async fn run_step(
 }
 
 /// Run every actor instance concurrently. Returns all step outcomes.
+///
+/// Start offsets come from the seed, so a replay keeps the same timing plan. `token` and
+/// `uuid` come from `nonce` (fresh every run): a replay must not reuse identities the app
+/// has already seen, or idempotency checks would hide the bug.
 pub async fn run_actors(
     ctx: Arc<Ctx>,
     scn: &Scenario,
     base: &Vars,
     seed: u64,
+    nonce: u64,
 ) -> Result<Vec<Outcome>> {
     let mut rng = stream(seed, "workload");
+    let mut ids = stream(seed ^ nonce, "identity");
     let [lo, hi] = scn.schedule.start_jitter_ms;
     let mut set = tokio::task::JoinSet::new();
     let mut global = 0u32;
     for actor in &scn.actors {
         for inst in 0..actor.count {
             let offset = if hi > 0 { rng.gen_range(lo..=hi) } else { 0 };
-            let token: u64 = rng.r#gen();
+            let token: u64 = ids.r#gen();
             let mut vars = base.clone();
             vars.insert("actor".into(), actor.name.clone());
             vars.insert("i".into(), inst.to_string());
             vars.insert("n".into(), global.to_string());
             vars.insert("token".into(), format!("{token:016x}"));
-            vars.insert("uuid".into(), uuid_from(token, rng.r#gen()));
+            vars.insert("uuid".into(), uuid_from(token, ids.r#gen()));
             global += 1;
             let ctx = ctx.clone();
             let steps = actor.steps.clone();

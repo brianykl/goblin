@@ -122,40 +122,6 @@ pub fn ready_status(f: &Frame) -> Option<u8> {
 /// The single-byte answer a server gives to an `SSLRequest` or `GSSENCRequest` it refuses.
 pub const REFUSE_ENCRYPTION: &[u8] = b"N";
 
-/// Does this query commit a transaction? Checks every `;`-separated statement, since a
-/// simple query may carry several (`begin; ...; commit`). Used for the lost-commit fault.
-pub fn is_commit(sql: &str) -> bool {
-    sql.split(';').any(|stmt| {
-        let s = stmt.trim_start().trim_start_matches('(');
-        let word: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-        word.eq_ignore_ascii_case("commit") || word.eq_ignore_ascii_case("end")
-    })
-}
-
-/// Collapse whitespace and truncate, for reports.
-pub fn compact_sql(sql: &str, max: usize) -> String {
-    let mut out = String::with_capacity(sql.len().min(max + 3));
-    let mut last_space = true;
-    for c in sql.chars() {
-        if c.is_whitespace() {
-            if !last_space {
-                out.push(' ');
-                last_space = true;
-            }
-        } else {
-            out.push(c);
-            last_space = false;
-        }
-    }
-    let out = out.trim_end().to_string();
-    if out.chars().count() > max {
-        let cut: String = out.chars().take(max).collect();
-        format!("{cut}…")
-    } else {
-        out
-    }
-}
-
 /// Build a typed message (tests).
 #[cfg(test)]
 pub fn build_typed(tag: u8, body: &[u8]) -> Bytes {
@@ -232,21 +198,5 @@ mod tests {
     fn rejects_garbage_length() {
         let mut buf = BytesMut::from(&[b'Q', 0, 0, 0, 1][..]);
         assert!(take_typed(&mut buf).is_err());
-    }
-
-    #[test]
-    fn commit_detection() {
-        assert!(is_commit("COMMIT"));
-        assert!(is_commit("  commit;"));
-        assert!(is_commit("END"));
-        assert!(!is_commit("committed_at = now()"));
-        assert!(!is_commit("select 1"));
-        assert!(is_commit("begin; insert into t values (1); commit"));
-    }
-
-    #[test]
-    fn compacting() {
-        assert_eq!(compact_sql("select  *\n  from t", 100), "select * from t");
-        assert_eq!(compact_sql("abcdef", 3), "abc…");
     }
 }

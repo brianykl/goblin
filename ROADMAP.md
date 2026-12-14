@@ -8,8 +8,9 @@
 
 ## Current status
 
-- **v0.1 MVP built (2026-12-13).** Postgres-aware proxy with statement steering (`defer_writes`, `random`, `pct`, `auto`), seeded faults (latency, reset, lost commit ack), HTTP/exec workloads, SQL and response invariants, multi-seed runs, replay with reproduction rates, shrinking, `goblin up` daemon, `doctor`, `init`, MCP server, `examples/buggy-shop`.
-- **Measured:** buggy-shop oversell found in 65/100 seeds with `auto` vs 19/100 without steering; the fixed endpoint passes 100/100; an 8-buyer faulted failure shrinks to 2 buyers in 53 runs. On a real Python/Postgres app, a double-submit race was found 30/30 with `defer_writes` vs ~1 in 4 unsteered.
+- **v0.1 MVP built (2026-12-13).** Postgres-aware proxy with statement steering (`defer_writes`, `random`, `auto`), seeded faults (latency, reset, lost commit ack), HTTP/exec workloads, SQL and response invariants, multi-seed runs, replay with reproduction rates, shrinking, `goblin up` daemon, `doctor`, `init`, MCP server, `examples/buggy-shop`.
+- **Review pass (2026-12-14).** One SQL classifier for the whole tool (whole statements, every statement of a batch); Flush-terminated steps serialized; one process owns the proxies and serves the others (progress, cancellation, project check); PCT removed; `{{uuid}}`/`{{token}}` fresh on replay; real TCP resets; lost acks for autocommit writes.
+- **Measured (seeds 1000–1099):** buggy-shop oversell found 100/100 with `defer_writes`, 80/100 with `auto`, 39/100 `random`, 9/100 without steering; the fixed endpoint passes 100/100; an 8-buyer faulted failure shrinks to 2 buyers in ~30 runs. On a real Python/Postgres app, a double-submit race was found 30/30 with `defer_writes` vs ~1 in 4 unsteered.
 - **Next:** try it on more real stacks; container faults (M9); HTTP-aware faults for third-party mocks; Elle-style history checks; publish to crates.io.
 
 ---
@@ -18,7 +19,7 @@
 
 Each milestone ends with a checkpoint: a demo or test that must pass before moving on. Estimates assume evenings and weekends.
 
-Status as of v0.1: M1–M8 done (M8 as statement-level steering plus the lost-commit fault), M10 mostly done (no crates.io release or demo GIF yet), M9 not started, M11 (PCT) shipped early because it turned out to be the core of the tool.
+Status as of v0.1: M1–M8 done (M8 as statement-level steering plus the lost-commit fault), M10 mostly done (no crates.io release or demo GIF yet), M9 not started, M11 shipped early as statement steering because it turned out to be the core of the tool; the PCT algorithm itself was tried and removed (see decisions).
 
 | # | Milestone | Rust you'll learn | Distributed-systems idea | Checkpoint | Est. |
 |---|---|---|---|---|---|
@@ -54,8 +55,11 @@ Record settled decisions with a date and a one-line reason.
 | 2026-12-13 | Published crate `goblin-chaos`, binary `goblin` | `goblin` is taken on crates.io |
 | 2026-12-13 | License MIT OR Apache-2.0 | Rust norm |
 | 2026-12-13 | Scenario format is pure TOML plus `exec` steps/hooks as the escape hatch | Agent-writable; shell covers the odd setup |
-| 2026-12-13 | Default strategy `auto` (half `defer_writes`, quarter `random`, quarter `pct`) | Measured on buggy-shop: defer_writes 60/60, random 22/60, pct 9/60 |
+| 2026-12-13 | Default strategy `auto` | Measured on buggy-shop: defer_writes 60/60, random 22/60, pct 9/60 |
 | 2026-12-13 | `goblin up` daemon; other commands forward to it when the ports are taken | The app must stay connected to the proxy between runs |
+| 2026-12-14 | Remove PCT; `auto` = `defer_writes` 3/4, `random` 1/4 | PCT was last in every measurement, and its probability bound does not hold here: priorities attach to pooled connections (not requests), and a lone statement is released by timeout regardless of priority. Less code, no false guarantee |
+| 2026-12-14 | Whoever binds the proxies (up, run or mcp) also serves the control port; hosts refuse other projects | Removes the three-owners problem: one process owns global scheduler state, every other command is a client |
+| 2026-12-14 | `token`/`uuid`/`run` come from a per-run nonce, not the seed | Replays must not re-send identities the app already stored, or idempotency hides the bug |
 | 2026-12-13 | Single crate kept | No module has earned a split yet |
 
 ### Open

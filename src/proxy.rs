@@ -10,11 +10,12 @@
 use crate::config::{ProxyCfg, ProxyKind};
 use crate::pgwire::{self, Frame};
 use crate::sched::{Action, ConnId, Msg, Scheduler};
+use crate::sql::{self, Effects};
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -34,15 +35,15 @@ pub struct EngineStats {
 }
 
 impl Engine {
+    /// Bind every proxy, then start serving. Binding all of them first means a port
+    /// conflict leaves nothing half-started.
     pub async fn start(proxies: &[ProxyCfg]) -> Result<Self> {
-        let sched = Scheduler::spawn();
-        let next_conn = Arc::new(AtomicU64::new(1));
-        let stats = Arc::new(EngineStats::default());
+        let mut listeners = Vec::with_capacity(proxies.len());
         for p in proxies {
-            let listener = TcpListener::bind(&p.listen).await.map_err(|e| {
+            let l = TcpListener::bind(&p.listen).await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AddrInUse {
                     anyhow::anyhow!(
-                        "proxy {:?}: {} is already in use. If `goblin up` is running, goblin commands use it automatically; otherwise stop whatever holds the port or change `listen` in goblin.toml",
+                        "proxy {:?}: {} is already in use. If another goblin owns it, it must be serving this project; otherwise stop whatever holds the port or change `listen` in goblin.toml",
                         p.name,
                         p.listen
                     )
@@ -50,43 +51,62 @@ impl Engine {
                     anyhow::anyhow!("proxy {:?}: cannot listen on {}: {e}", p.name, p.listen)
                 }
             })?;
-            let p = p.clone();
-            let sched = sched.clone();
-            let next_conn = next_conn.clone();
-            let stats = stats.clone();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((client, _)) = listener.accept().await else {
-                        continue;
-                    };
-                    let _ = client.set_nodelay(true);
-                    let conn = next_conn.fetch_add(1, Ordering::Relaxed);
-                    let p = p.clone();
-                    let sched = sched.clone();
-                    let stats = stats.clone();
-                    tokio::spawn(async move {
-                        stats.total_conns.fetch_add(1, Ordering::Relaxed);
-                        stats.open_conns.fetch_add(1, Ordering::Relaxed);
-                        let res = match p.kind {
-                            ProxyKind::Postgres => pg_conn(client, &p, conn, &sched).await,
-                            ProxyKind::Tcp => tcp_conn(client, &p, conn, &sched).await,
-                        };
-                        sched.send(Msg::Close { conn });
-                        stats.open_conns.fetch_sub(1, Ordering::Relaxed);
-                        if let Err(e) = res
-                            && std::env::var_os("GOBLIN_DEBUG").is_some()
-                        {
-                            eprintln!("goblin: {} conn {conn}: {e:#}", p.name);
-                        }
-                    });
-                }
-            });
+            listeners.push(l);
+        }
+        let sched = Scheduler::spawn();
+        let stats = Arc::new(EngineStats::default());
+        let next_conn = Arc::new(AtomicU64::new(1));
+        for (listener, p) in listeners.into_iter().zip(proxies) {
+            tokio::spawn(accept_loop(
+                listener,
+                p.clone(),
+                sched.clone(),
+                stats.clone(),
+                next_conn.clone(),
+            ));
         }
         Ok(Self {
             sched,
             proxies: proxies.to_vec(),
             stats,
         })
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    p: ProxyCfg,
+    sched: Scheduler,
+    stats: Arc<EngineStats>,
+    next_conn: Arc<AtomicU64>,
+) {
+    loop {
+        let client = match listener.accept().await {
+            Ok((c, _)) => c,
+            Err(_) => {
+                // Out of file descriptors and the like: back off instead of spinning.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = client.set_nodelay(true);
+        let conn = next_conn.fetch_add(1, Ordering::Relaxed);
+        let (p, sched, stats) = (p.clone(), sched.clone(), stats.clone());
+        tokio::spawn(async move {
+            stats.total_conns.fetch_add(1, Ordering::Relaxed);
+            stats.open_conns.fetch_add(1, Ordering::Relaxed);
+            let res = match p.kind {
+                ProxyKind::Postgres => pg_conn(client, &p, conn, &sched).await,
+                ProxyKind::Tcp => tcp_conn(client, &p, conn, &sched).await,
+            };
+            sched.send(Msg::Close { conn });
+            stats.open_conns.fetch_sub(1, Ordering::Relaxed);
+            if let Err(e) = res
+                && std::env::var_os("GOBLIN_DEBUG").is_some()
+            {
+                eprintln!("goblin: {} conn {conn}: {e:#}", p.name);
+            }
+        });
     }
 }
 
@@ -100,6 +120,9 @@ struct Shared {
     ready: AtomicBool,
     /// Drop the reply to the current step and cut the client (lost commit ack).
     lose_ack: AtomicBool,
+    /// Released steps that ended with Flush and have had no reply yet. They complete on
+    /// the next server message instead of on ReadyForQuery.
+    flushes: AtomicU32,
 }
 
 async fn pg_conn(
@@ -146,6 +169,7 @@ async fn pg_conn(
     let shared = Arc::new(Shared {
         ready: AtomicBool::new(false),
         lose_ack: AtomicBool::new(false),
+        flushes: AtomicU32::new(0),
     });
     let (cr, cw) = client.into_split();
     let (ur, uw) = upstream.into_split();
@@ -163,51 +187,51 @@ async fn pg_client_to_server(
     sched: &Scheduler,
     shared: Arc<Shared>,
 ) -> Result<()> {
+    // Prepared statements by name, so a Bind can be attributed to its SQL.
     let mut stmts: HashMap<String, String> = HashMap::new();
+    // The step being assembled: frames to forward and the SQL they carry.
     let mut frames: Vec<Bytes> = Vec::new();
     let mut sqls: Vec<String> = Vec::new();
-    let mut commit = false;
+    let mut fx = Effects::default();
     loop {
         while let Some(f) = pgwire::take_typed(&mut buf)? {
-            let tag = f.tag.unwrap();
             if !shared.ready.load(Ordering::Acquire) {
                 // Authentication phase: forward as-is.
                 uw.write_all(&f.raw).await?;
                 continue;
             }
-            let mut boundary: Option<u32> = None;
-            match tag {
+            // Does this message end a step, and how does the step complete?
+            let mut ends_step: Option<Completion> = None;
+            match f.tag.unwrap() {
                 b'Q' => {
                     if let Some(sql) = pgwire::query_sql(&f) {
-                        commit |= pgwire::is_commit(&sql);
+                        fx = fx.merge(Effects::of(&sql));
                         sqls.push(sql);
                     }
-                    boundary = Some(1);
+                    ends_step = Some(Completion::Ready);
                 }
                 b'P' => {
                     if let Some((name, sql)) = pgwire::parse_stmt(&f) {
-                        stmts.insert(name, sql.clone());
-                        commit |= pgwire::is_commit(&sql);
-                        sqls.push(sql);
+                        stmts.insert(name, sql);
                     }
                 }
                 b'B' => {
                     if let Some((_, name)) = pgwire::bind_stmt(&f)
                         && let Some(sql) = stmts.get(&name)
-                        && sqls.last() != Some(sql)
                     {
-                        commit |= pgwire::is_commit(sql);
+                        fx = fx.merge(Effects::of(sql));
                         sqls.push(sql.clone());
                     }
                 }
-                b'S' | b'F' => boundary = Some(1),
-                b'H' => boundary = Some(0),
+                // Sync and FunctionCall are answered with ReadyForQuery; Flush is not.
+                b'S' | b'F' => ends_step = Some(Completion::Ready),
+                b'H' => ends_step = Some(Completion::Reply),
                 b'X' => {
                     frames.push(f.raw);
                     write_frames(&mut uw, &mut frames).await?;
                     return Ok(());
                 }
-                // COPY data flows without steering.
+                // COPY data belongs to a step already released: forward it immediately.
                 b'd' | b'c' | b'f' => {
                     frames.push(f.raw);
                     write_frames(&mut uw, &mut frames).await?;
@@ -216,26 +240,29 @@ async fn pg_client_to_server(
                 _ => {}
             }
             frames.push(f.raw);
-            if let Some(expects) = boundary {
-                let sql = pgwire::compact_sql(&sqls.join("; "), 160);
-                let d = sched.step(conn, sql, commit, expects).await;
+            if let Some(completion) = ends_step {
+                let sql = sql::compact(&sqls.join("; "), 160);
+                let d = sched.step(conn, sql, std::mem::take(&mut fx)).await;
                 sqls.clear();
-                commit = false;
                 if d.delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(d.delay_ms)).await;
                 }
                 match d.action {
-                    Action::Reset => bail!("reset by fault"),
+                    Action::Reset => {
+                        reset(cr.as_ref(), uw.as_ref());
+                        bail!("reset by fault");
+                    }
                     Action::LoseAck => shared.lose_ack.store(true, Ordering::Release),
                     Action::Forward => {}
+                }
+                if completion == Completion::Reply {
+                    shared.flushes.fetch_add(1, Ordering::AcqRel);
                 }
                 write_frames(&mut uw, &mut frames).await?;
             }
         }
         if cr.read_buf(&mut buf).await? == 0 {
-            if !frames.is_empty() {
-                write_frames(&mut uw, &mut frames).await?;
-            }
+            write_frames(&mut uw, &mut frames).await?;
             return Ok(());
         }
     }
@@ -283,14 +310,37 @@ async fn pg_server_to_client(
                 continue;
             }
             out.extend_from_slice(&f.raw);
+            // A reply completes the oldest step that ended with Flush. ReadyForQuery
+            // completes any that got no reply of their own.
+            let flushed = if is_ready {
+                shared.flushes.swap(0, Ordering::AcqRel)
+            } else {
+                shared
+                    .flushes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .map_or(0, |_| 1)
+            };
+            if flushed > 0 {
+                // Deliver what the client is waiting for before releasing anyone else.
+                cw.write_all(&out).await?;
+                out.clear();
+                for _ in 0..flushed {
+                    sched.send(Msg::Ready { conn, status: None });
+                }
+            }
             if is_ready {
                 let status = pgwire::ready_status(&f).unwrap_or(b'I');
+                // Mark the connection ready before the client can see this reply, or its
+                // first statement could slip through unsteered.
+                shared.ready.store(true, Ordering::Release);
                 // Deliver the reply before telling the scheduler, so the client sees its
                 // result no later than the next released statement starts.
                 cw.write_all(&out).await?;
                 out.clear();
-                shared.ready.store(true, Ordering::Release);
-                sched.send(Msg::Ready { conn, status });
+                sched.send(Msg::Ready {
+                    conn,
+                    status: Some(status),
+                });
             }
         }
         if !out.is_empty() {
@@ -298,6 +348,22 @@ async fn pg_server_to_client(
             out.clear();
         }
     }
+}
+
+/// Make both sockets close with a TCP RST (connection reset) rather than a clean FIN
+/// when they are dropped, the way a crashed peer or a middlebox timeout looks.
+fn reset(client: &TcpStream, upstream: &TcpStream) {
+    let _ = client.set_zero_linger();
+    let _ = upstream.set_zero_linger();
+}
+
+/// How the server signals that a step finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    /// `ReadyForQuery` (after `Query`, `Sync` or `FunctionCall`).
+    Ready,
+    /// Any reply (after `Flush`, which the server answers without `ReadyForQuery`).
+    Reply,
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +395,7 @@ async fn tcp_conn(client: TcpStream, p: &ProxyCfg, conn: ConnId, sched: &Schedul
                 tokio::time::sleep(Duration::from_millis(d.delay_ms)).await;
             }
             if d.action == Action::Reset {
+                reset(cr.as_ref(), uw.as_ref());
                 bail!("reset by fault");
             }
             uw.write_all(&buf[..n]).await?;
@@ -398,7 +465,6 @@ mod pg_tests {
                 ..Default::default()
             },
             faults,
-            expected_steps: 8,
             steer_targets: vec!["pg".into()],
             fault_targets: vec!["pg".into()],
         }

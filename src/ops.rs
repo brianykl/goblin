@@ -6,13 +6,12 @@ use crate::db::Db;
 use crate::history::Event;
 use crate::report::{self, Report};
 use crate::runner::{self, Plan, RunResult, Runner, Status};
-use crate::template::{self, Vars};
+use crate::template::Vars;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-
-pub const DEFAULT_EXPECTED_STEPS: u64 = 8;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunArgs {
@@ -33,7 +32,7 @@ fn one() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignReport {
-    pub status: String,
+    pub status: Status,
     pub scenario: String,
     pub runs: u32,
     pub failures: u32,
@@ -84,12 +83,11 @@ pub async fn run_campaign(
     runner: &Runner,
     args: &RunArgs,
     progress: &(dyn Fn(&RunResult) + Sync),
+    cancel: &AtomicBool,
 ) -> Result<CampaignReport> {
     let scn = Scenario::load(&args.scenario, &runner.ctx)?;
     let start_seed = args.seed.unwrap_or_else(seed_from_clock);
     let started = std::time::Instant::now();
-    let mut expected = DEFAULT_EXPECTED_STEPS;
-    let mut learned = false;
     let mut failures = 0;
     let mut errors = 0;
     let mut failing_seeds = vec![];
@@ -99,24 +97,17 @@ pub async fn run_campaign(
     let batch = runner::timestamp();
     let focus = report::focus_tables(&scn);
     for i in 0..args.runs.max(1) {
+        if i > 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let seed = start_seed.wrapping_add(i as u64);
         let plan = Plan {
             seed,
             scenario: scn.clone(),
-            expected_steps: expected,
         };
         let res = runner.run(&plan).await?;
         done += 1;
         progress(&res);
-        if res.stats.contended > 0 {
-            // PCT works best when k matches reality; learn it from the runs so far.
-            expected = if learned {
-                expected.max(res.stats.contended).min(10_000)
-            } else {
-                res.stats.contended
-            };
-            learned = true;
-        }
         let bad = res.status != Status::Pass;
         let dir = runner
             .ctx
@@ -151,14 +142,14 @@ pub async fn run_campaign(
         }
     }
     let status = if failures > 0 {
-        "fail"
+        Status::InvariantViolated
     } else if errors > 0 {
-        "error"
+        Status::Error
     } else {
-        "pass"
+        Status::Pass
     };
     Ok(CampaignReport {
-        status: status.into(),
+        status,
         scenario: scn.name.clone(),
         runs: done,
         failures,
@@ -187,15 +178,22 @@ pub struct ReplayReport {
     pub errors: Vec<String>,
 }
 
+/// Run `plan` up to `times` times. Returns (runs done, failures, invariants seen, errors).
 async fn reproduce(
     runner: &Runner,
     plan: &Plan,
     times: u32,
-) -> Result<(u32, BTreeSet<String>, Vec<String>)> {
+    cancel: &AtomicBool,
+) -> Result<(u32, u32, BTreeSet<String>, Vec<String>)> {
     let mut hits = 0;
+    let mut done = 0;
     let mut seen = BTreeSet::new();
     let mut errors = vec![];
     for _ in 0..times {
+        if done > 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        done += 1;
         let r = runner.run(plan).await?;
         match r.status {
             Status::InvariantViolated => {
@@ -206,13 +204,17 @@ async fn reproduce(
             Status::Pass => {}
         }
     }
-    Ok((hits, seen, errors))
+    Ok((done, hits, seen, errors))
 }
 
-pub async fn replay(runner: &Runner, dir: &Path, times: u32) -> Result<ReplayReport> {
+pub async fn replay(
+    runner: &Runner,
+    dir: &Path,
+    times: u32,
+    cancel: &AtomicBool,
+) -> Result<ReplayReport> {
     let plan = runner::load_plan(dir)?;
-    let times = times.max(1);
-    let (hits, seen, mut errors) = reproduce(runner, &plan, times).await?;
+    let (times, hits, seen, mut errors) = reproduce(runner, &plan, times.max(1), cancel).await?;
     errors.dedup();
     Ok(ReplayReport {
         run_dir: rel(&runner.ctx, dir),
@@ -231,7 +233,6 @@ pub async fn replay(runner: &Runner, dir: &Path, times: u32) -> Result<ReplayRep
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShrinkReport {
-    pub status: String,
     pub original: String,
     pub minimal: String,
     /// Human-readable list of what was removed.
@@ -276,14 +277,8 @@ pub fn describe(s: &Scenario) -> String {
         ));
     }
     parts.push(match s.steer.strategy {
-        Strategy::Auto => format!(
-            "auto steering (defer-writes/random/pct depth {})",
-            s.steer.depth
-        ),
-        Strategy::DeferWrites => "defer-writes steering".into(),
-        Strategy::Pct => format!("pct depth {}", s.steer.depth),
-        Strategy::Random => "random steering".into(),
         Strategy::Off => "no steering".into(),
+        st => format!("{} steering", st.name()),
     });
     parts.join(" + ")
 }
@@ -370,15 +365,6 @@ fn candidates(s: &Scenario) -> Vec<(String, Scenario)> {
         c.schedule.start_jitter_ms = [0, 0];
         out.push(("removed start jitter".into(), c));
     }
-    // Simpler steering.
-    if matches!(s.steer.strategy, Strategy::Pct | Strategy::Auto) && s.steer.depth > 1 {
-        let mut c = s.clone();
-        c.steer.depth -= 1;
-        out.push((
-            format!("pct depth {}→{}", s.steer.depth, s.steer.depth - 1),
-            c,
-        ));
-    }
     out
 }
 
@@ -387,6 +373,7 @@ pub async fn shrink(
     dir: &Path,
     tries: u32,
     progress: &(dyn Fn(&str) + Sync),
+    cancel: &AtomicBool,
 ) -> Result<ShrinkReport> {
     let original = runner::load_plan(dir)?;
     let result_path = dir.join("result.json");
@@ -436,11 +423,19 @@ pub async fn shrink(
         seed: seed0,
         ..original.clone()
     };
+    // `auto` picks a strategy per seed; pin the one that failed so other seeds keep it.
+    if let Some(st) = best_result.stats.strategy {
+        best.scenario.steer.strategy = st;
+    }
     let mut log = vec![];
     progress(&format!("start: {}", describe(&best.scenario)));
     let mut improved = true;
     while improved {
         improved = false;
+        if cancel.load(Ordering::Relaxed) {
+            progress("cancelled; keeping the smallest plan so far");
+            break;
+        }
         for (what, cand) in candidates(&best.scenario) {
             if cand.validate(&runner.ctx).is_err() {
                 continue;
@@ -448,15 +443,11 @@ pub async fn shrink(
             let plan = Plan {
                 seed: best.seed,
                 scenario: cand,
-                expected_steps: best.expected_steps,
             };
             if let Some((seed, r)) = fails(runner, &plan, tries, &target, &mut runs_used).await? {
                 progress(&format!("✓ {what}"));
                 log.push(what);
                 best = Plan { seed, ..plan };
-                if r.stats.contended > 0 {
-                    best.expected_steps = r.stats.contended;
-                }
                 best_result = r;
                 improved = true;
                 break;
@@ -466,8 +457,7 @@ pub async fn shrink(
         }
     }
     // Measure how reliably the minimal plan reproduces with its seed.
-    let measure = (tries * 2).max(5);
-    let (hits, _, _) = reproduce(runner, &best, measure).await?;
+    let (measure, hits, _, _) = reproduce(runner, &best, (tries * 2).max(5), cancel).await?;
     runs_used += measure;
     let out_dir = dir
         .parent()
@@ -476,7 +466,6 @@ pub async fn shrink(
     runner::save_run(&out_dir, &best, &best_result)?;
     let shown = rel(&runner.ctx, &out_dir);
     Ok(ShrinkReport {
-        status: "shrunk".into(),
         original: describe(&original.scenario),
         minimal: describe(&best.scenario),
         steps: log,
@@ -494,7 +483,7 @@ pub async fn shrink(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckReport {
-    pub status: String,
+    pub status: Status,
     pub results: Vec<CheckResult>,
 }
 
@@ -521,37 +510,29 @@ pub async fn check(ctx: &ProjectCtx, scenario: &Path, vars: &Vars) -> Result<Che
         vars.entry(k.clone()).or_insert_with(|| v.clone());
     }
     let mut results = vec![];
-    for inv in scn.invariants.iter() {
-        let Some(sql) = &inv.sql else { continue };
-        let sql = match template::render_sql(sql, &vars) {
-            Ok(s) => s,
-            Err(e) => {
-                results.push(CheckResult {
-                    invariant: inv.name.clone(),
-                    ok: false,
-                    detail: Some(format!("skipped: {e} (pass --var name=value)")),
-                });
-                continue;
-            }
-        };
-        let rows = db
-            .query(&sql)
+    // Response invariants need a workload; only SQL ones can be checked at rest.
+    for inv in scn.invariants.iter().filter(|i| i.sql.is_some()) {
+        let v = runner::check_invariant(inv, Some(&db), &vars, &[])
             .await
-            .with_context(|| format!("invariant {:?}", inv.name))?;
+            .with_context(|| {
+                format!(
+                    "invariant {:?} (pass missing values with --var name=value)",
+                    inv.name
+                )
+            })?;
         results.push(CheckResult {
             invariant: inv.name.clone(),
-            ok: rows.is_empty(),
-            detail: rows.first().map(|r| {
-                r.iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }),
+            ok: v.is_none(),
+            detail: v.map(|v| v.detail),
         });
     }
     let ok = results.iter().all(|r| r.ok);
     Ok(CheckReport {
-        status: if ok { "pass".into() } else { "fail".into() },
+        status: if ok {
+            Status::Pass
+        } else {
+            Status::InvariantViolated
+        },
         results,
     })
 }
@@ -608,7 +589,7 @@ pub fn explain(dir: &Path, max_lines: usize) -> Result<String> {
                 let body = if body.is_empty() {
                     String::new()
                 } else {
-                    format!(" {}", crate::pgwire::compact_sql(body, 60))
+                    format!(" {}", crate::sql::compact(body, 60))
                 };
                 format!("{:>6}  {actor}#{inst} ← {st} in {ms}ms{body}", e.t)
             }
@@ -624,11 +605,7 @@ pub fn explain(dir: &Path, max_lines: usize) -> Result<String> {
                 if sql.is_empty() && fault.is_none() {
                     continue;
                 }
-                let mut l = format!(
-                    "{:>6}    db c{conn}: {}",
-                    e.t,
-                    crate::pgwire::compact_sql(sql, 80)
-                );
+                let mut l = format!("{:>6}    db c{conn}: {}", e.t, crate::sql::compact(sql, 80));
                 if sql.is_empty() {
                     l = format!("{:>6}    {target} c{conn}", e.t);
                 }
@@ -643,9 +620,6 @@ pub fn explain(dir: &Path, max_lines: usize) -> Result<String> {
                     l.push_str(&format!("   [FAULT {f}]"));
                 }
                 l
-            }
-            Event::PriorityChange { conn, .. } => {
-                format!("{:>6}    (pct: c{conn} drops to lowest priority)", e.t)
             }
             Event::Invariant { name, ok, detail } => {
                 format!(
@@ -695,23 +669,51 @@ two connections reading before either writes.\n",
     Ok(out)
 }
 
-pub fn list_scenarios(ctx: &ProjectCtx) -> Vec<serde_json::Value> {
-    let mut out = vec![];
-    let dir = ctx.scenarios_dir();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return out;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenarioInfo {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// One-line summary of what a run does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Why the file does not load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Every scenario in scenarios/, loaded and validated.
+pub fn list_scenarios(ctx: &ProjectCtx) -> Vec<ScenarioInfo> {
+    let Ok(rd) = std::fs::read_dir(ctx.scenarios_dir()) else {
+        return vec![];
     };
     let mut paths: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "toml"))
         .collect();
     paths.sort();
-    for p in paths {
-        let shown = rel(ctx, &p);
-        match Scenario::load(&p, ctx) {
-            Ok(s) => out.push(serde_json::json!({"path": shown, "name": s.name, "description": s.description, "plan": describe(&s)})),
-            Err(e) => out.push(serde_json::json!({"path": shown, "error": format!("{e:#}")})),
-        }
-    }
-    out
+    paths
+        .iter()
+        .map(|p| {
+            let path = rel(ctx, p);
+            match Scenario::load(p, ctx) {
+                Ok(s) => ScenarioInfo {
+                    path,
+                    plan: Some(describe(&s)),
+                    name: Some(s.name),
+                    description: (!s.description.is_empty()).then_some(s.description),
+                    error: None,
+                },
+                Err(e) => ScenarioInfo {
+                    path,
+                    name: None,
+                    description: None,
+                    plan: None,
+                    error: Some(format!("{e:#}")),
+                },
+            }
+        })
+        .collect()
 }

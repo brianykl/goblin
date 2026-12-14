@@ -6,18 +6,19 @@ use crate::service::{Backend, Request};
 use crate::template::Vars;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const PROTOCOL: &str = "2025-06-18";
 
 const GUIDE: &str = "goblin finds race conditions in a running app by steering the order in which concurrent requests' \
-database statements reach Postgres (PCT), injecting seeded faults, and checking invariants against the real database. \
+database statements reach Postgres (reads before writes, or random order), injecting seeded faults, and checking invariants against the real database. \
 Workflow: list_scenarios → (write_scenario if needed) → run_scenario with runs=20..100 → on failure, shrink → explain → fix the code → \
 run_scenario again with many runs to confirm. The app's database connection must point at goblin's postgres proxy (see doctor). \
 Scenario TOML: name; [[setup]] sql=... (columns of the first row become {{vars}}); [[actor]] name, count, [[actor.step]] http={method,path,json} \
 (\"{{var|int}}\" for typed JSON); [[invariant]] name + sql (rows returned = violation) or responses={actor,status=\"2xx\",max=1}; \
-optional [steer] strategy=pct|random|off, depth; [faults] latency_ms=[lo,hi], reset_probability, lost_commit_probability.";
+optional [steer] strategy=auto|defer_writes|random|off (default auto); [faults] latency_ms=[lo,hi], reset_probability, lost_commit_probability. \
+Use {{run}} (unique per run) for names and keys created in setup; replays re-use the seed.";
 
 fn tools() -> Value {
     json!([
@@ -39,7 +40,7 @@ fn tools() -> Value {
             "name": "run_scenario",
             "description": "Run a scenario for up to `runs` seeds, stopping at the first invariant violation. Returns a compact report with the violating seed, request outcomes, the database interleaving goblin chose and the run directory for replay/shrink/explain.",
             "inputSchema": {"type": "object", "properties": {
-                "scenario": {"type": "string", "description": "Path to the scenario TOML (relative to the project root or absolute)"},
+                "scenario": {"type": "string", "description": "Scenario name in scenarios/ (e.g. buy_race) or path to its TOML"},
                 "runs": {"type": "integer", "default": 20},
                 "seed": {"type": "integer"},
                 "keep_going": {"type": "boolean", "default": false}
@@ -100,11 +101,24 @@ impl Server {
         }
     }
 
+    /// Once this server owns the proxies it keeps them (and serves other goblin commands);
+    /// a goblin owned by another process is looked up again on every call, since it may
+    /// have stopped.
     async fn backend(&mut self) -> Result<&Backend> {
-        if self.backend.is_none() {
+        if !matches!(self.backend, Some(Backend::Local(_))) {
             self.backend = Some(Backend::acquire(&self.ctx).await?);
         }
         Ok(self.backend.as_ref().unwrap())
+    }
+
+    fn scenario(&self, args: &Value) -> Result<PathBuf> {
+        let given = args
+            .get("scenario")
+            .and_then(Value::as_str)
+            .context("scenario is required")?;
+        self.ctx
+            .resolve_scenario(&self.path(given))
+            .or_else(|_| self.ctx.resolve_scenario(Path::new(given)))
     }
 
     async fn call(&mut self, name: &str, args: &Value) -> Result<String> {
@@ -140,7 +154,7 @@ impl Server {
             }
             "run_scenario" => {
                 let req = Request::Run(ops::RunArgs {
-                    scenario: self.path(&s("scenario").context("scenario is required")?),
+                    scenario: self.scenario(args)?,
                     seed: args.get("seed").and_then(Value::as_u64),
                     runs: n("runs", 20) as u32,
                     keep_going: args
@@ -175,14 +189,7 @@ impl Server {
                         vars.insert(k.clone(), crate::template::value_to_var(v));
                     }
                 }
-                serde_json::to_value(
-                    ops::check(
-                        &self.ctx,
-                        &self.path(&s("scenario").context("scenario is required")?),
-                        &vars,
-                    )
-                    .await?,
-                )?
+                serde_json::to_value(ops::check(&self.ctx, &self.scenario(args)?, &vars).await?)?
             }
             "doctor" => serde_json::to_value(crate::doctor::run(&self.ctx).await)?,
             other => bail!("unknown tool {other}"),

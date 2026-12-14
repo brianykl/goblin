@@ -7,22 +7,23 @@ goblin sits between your app and Postgres. While a scenario runs, it holds each 
 One binary. No agents, SDKs or code changes in your app: you point its database URL at goblin.
 
 ```
-$ goblin run scenarios/buy_race.toml --runs 50
-✗ invariant violated  buy_race  seed 1001
-  ✗ no_oversell: id=4 orders=2 stock=-1
-  buyer POST /buy: 200×2
+$ goblin run buy_race --runs 50
+✗ invariant violated  buy_race  seed 100
+  ✗ no_oversell: id=1853 orders=2 stock=-1
+  ✗ one_winner: 2 2xx responses for actor "buyer", expected at most 1
+  buyer POST /buy: 2× 200
   db: 2 conns, 8 statements, 6 contended choices, 0 faults, defer_writes steering
   interleaving:
-    c1: select stock from items where id = $1  [chosen over c2]
-    c2: select stock from items where id = $1  [chosen over c1]
-    c2: update items set stock = stock - 1 where id = $1  [chosen over c1]
-    c2: insert into orders (item_id, buyer) values ($1, $2)  [chosen over c1]
-    c1: update items set stock = stock - 1 where id = $1
-    c1: insert into orders (item_id, buyer) values ($1, $2)
+    c4: select stock from items where id = $1  [chosen over c3]
+    c3: select stock from items where id = $1  [chosen over c4]
+    c4: update items set stock = stock - 1 where id = $1  [chosen over c3]
+    c4: insert into orders (item_id, buyer) values ($1, $2)  [chosen over c3]
+    c3: update items set stock = stock - 1 where id = $1
+    c3: insert into orders (item_id, buyer) values ($1, $2)
 
-$ goblin shrink runs/20261214-045435-buy_rush/3
-original: browser×3, buyer×8 (2 steps) + latency 0-15ms + reset p=0.01 + jitter 0-40ms
-minimal:  buyer×2 (1 step)  (seed 3, reproduces 10/10)
+$ goblin shrink runs/20261214-083659-buy_rush/7
+original: browser×3 (1 step), buyer×8 (2 steps) + latency 0-15ms + reset p=0.01 + jitter 0-40ms + auto steering
+minimal:  buyer×2 (1 step) + defer_writes steering  (seed 7, reproduces 6/6)
 ```
 
 **Status:** v0.1, early. It works on the example app and real Python/Postgres stacks; expect rough edges. See [`ROADMAP.md`](ROADMAP.md).
@@ -35,18 +36,17 @@ Most of those races are decided by **the order in which statements from differen
 
 ## Does steering actually help?
 
-Measured on [`examples/buggy-shop`](examples/buggy-shop) (FastAPI + psycopg pool + Postgres 16), two buyers arriving 0–30 ms apart (60–100 seeds per row):
+Measured on [`examples/buggy-shop`](examples/buggy-shop) (FastAPI + psycopg pool + Postgres 16), two buyers arriving 0–30 ms apart, seeds 1000–1099 for every row:
 
 | Setup | Oversell found |
 |---|---|
-| No steering (`strategy = "off"`, plain timing luck) | 19 / 100 |
-| `pct` (Probabilistic Concurrency Testing) | 9 / 60 |
-| `random` | 22 / 60 |
-| `defer_writes` | **60 / 60** |
-| `auto` (the default mix) | **65 / 100** |
+| No steering (`strategy = "off"`, plain timing luck) | 9 / 100 |
+| `random` order | 39 / 100 |
+| `defer_writes` (reads before writes) | **100 / 100** |
+| `auto` (the default: `defer_writes` 3 seeds in 4, else `random`) | **80 / 100** |
 | Fixed endpoint (`/buy_safe`), `auto` | 0 / 100 ✓ |
 
-Without steering, the race only shows up when the two requests happen to overlap. With steering, goblin makes them overlap and then picks the losing order.
+Without steering, the race only shows up when the two requests happen to overlap. With steering, goblin makes them overlap and then picks the losing order. A "chosen over" mark in the interleaving is a moment where another connection was waiting and goblin decided who went first.
 
 On a real production Python/Postgres codebase (Falcon + psycopg 3, ~20 statements per request), goblin found a double-submit check-then-act bug (two reservations for one user) in 30/30 seeds with `defer_writes`, against roughly 1 in 4 with timing luck alone. It also found a lost-update counter. Wide races like that counter show up without steering too; steering matters for the narrow ones.
 
@@ -63,10 +63,10 @@ goblin up &                        # proxy on 127.0.0.1:15432, passes traffic th
 uv run app.py &                    # the app, connected to goblin instead of Postgres
 goblin doctor                      # ✓ app traffic: goblin has seen 2 connections
 
-goblin run scenarios/buy_race.toml --runs 50
-goblin run scenarios/buy_race_safe.toml --runs 50     # the fixed endpoint passes
-goblin run scenarios/double_charge.toml --runs 20     # lost COMMIT ack + client retry = paid twice
-goblin run scenarios/buy_rush.toml --runs 20 && goblin shrink runs/<dir>/<seed>
+goblin run buy_race --runs 50
+goblin run buy_race_safe --runs 50       # the fixed endpoint passes
+goblin run double_charge --runs 20       # lost COMMIT ack + client retry = paid twice
+goblin run buy_rush --runs 20            # then: goblin shrink <run dir it prints>
 ```
 
 ## Your own app
@@ -77,9 +77,11 @@ goblin init                        # finds DATABASE_URL in your env or .env, wri
 ```
 
 1. Point the app's database URL at goblin (`init` prints the URL to use, e.g. `postgres://app:pw@127.0.0.1:15432/app`). Restart the app.
-2. `goblin up` in a terminal. Leave it running; with no scenario active it is a plain pass-through.
+2. `goblin up` in a terminal and leave it running. **Your app now reaches its database through goblin**, so keep it up while you work; with no scenario active it is a plain pass-through.
 3. `goblin doctor` confirms traffic is flowing.
-4. Write a scenario (or ask Claude to) and `goblin run scenarios/x.toml --runs 50`.
+4. Write a scenario (or ask Claude to) and `goblin run <name> --runs 50`.
+
+Only one goblin process owns the proxy ports: whichever starts first (`goblin up`, a `run`, or the MCP server). Every other goblin command for the same project sends its work there, with progress, and Ctrl-C cancels it.
 
 Docker Compose apps, pgbouncer, several databases, Redis and other dependencies, Django/Rails/Node settings: see [`docs/SETUP.md`](docs/SETUP.md).
 
@@ -114,14 +116,14 @@ Full reference: [`docs/SCENARIOS.md`](docs/SCENARIOS.md).
 ## How it works
 
 1. **Proxy.** goblin speaks just enough of the Postgres wire protocol to find statement boundaries (`Query`, `Parse/Bind/Execute/Sync`) and the server's `ReadyForQuery`.
-2. **Steer.** During a run, every statement is held until the scheduler releases it. Released statements run one at a time, so the database sees exactly the order goblin chose. A lone statement waits up to `gather_ms` when another actor could still send a competing one. A statement blocked on a lock is detected (`stuck_ms`) and stops holding up the others.
-3. **Choose.** Strategies: `defer_writes` (reads go before waiting writes, the interleaving behind oversells, lost updates and write skew), `random`, and `pct` (random priorities plus `depth − 1` priority-change points, after Burckhardt et al., ASPLOS 2010). `auto` picks one per run from the seed.
-4. **Fault.** Seeded latency and resets on any proxied dependency, plus **lost commit acknowledgements**: the `COMMIT` reaches Postgres but the app's connection is cut before the reply, so the app sees an error for work that actually happened.
+2. **Steer.** During a run, every statement is held until the scheduler releases it. Released statements run one at a time, so the database sees them in the order goblin chose. A lone statement waits up to `gather_ms` when another actor could still send a competing one. A statement blocked on a lock is detected (`stuck_ms`) and stops holding up the others.
+3. **Choose.** `defer_writes` releases waiting reads before waiting writes (and counts a `COMMIT` as a write only if its transaction wrote), so every transaction reads the old state: the interleaving behind oversells, lost updates and write skew. `random` picks any waiting connection, which reaches orders where a write must land between two reads. `auto` picks one per seed.
+4. **Fault.** Seeded latency and connection resets on any proxied dependency, plus **lost commit acknowledgements**: the `COMMIT` (or autocommit write) reaches Postgres but the app's connection is cut before the reply, so the app sees an error for work that actually happened.
 5. **Check.** SQL invariants against the real database, and response-count checks on what clients observed.
 6. **Shrink.** Remove actors, instances, steps, faults and jitter while the same invariant still fails, then measure the minimal plan's reproduction rate.
 7. **Report.** A compact JSON summary (~300 tokens), with `history.jsonl`, `plan.json` and `result.json` saved under `runs/`.
 
-goblin never claims determinism. The seed fixes the workload, the scheduling decisions and the fault decisions; CPU timing still varies. `goblin replay` reports how often a failure reproduces ("9/10").
+goblin never claims determinism. The seed fixes the workload plan and goblin's own choices, but which statements are waiting at a given moment still depends on timing. `goblin replay` reports how often a failure reproduces ("9/10").
 
 ## Agents (MCP)
 
@@ -135,19 +137,18 @@ Tools: `list_scenarios`, `write_scenario`, `run_scenario`, `replay`, `shrink`, `
 
 ```
 goblin init [--db URL] [--app URL] [--port 15432]   write goblin.toml + scenarios/example.toml
-goblin up                                           keep proxies open; other commands use it
-goblin doctor [--json]                              check database, upstreams, app, traffic
-goblin run <scenario> [--runs N] [--seed S] [--keep-going] [--json]
-goblin replay <run_dir> [--times 10] [--json]
-goblin shrink <run_dir> [--tries 5] [--json]
+goblin up                                           own the proxies; other commands use this one
+goblin doctor                                       check database, upstreams, app, traffic
+goblin scenarios                                    list and validate scenarios/
+goblin run <scenario> [--runs N] [--seed S] [--keep-going]
+goblin replay <run_dir> [--times 10]
+goblin shrink <run_dir> [--tries 5]
 goblin explain <run_dir> [--lines 80]
-goblin check <scenario> [--var k=v] [--json]        run SQL invariants against current data
-goblin validate <scenario>
-goblin scenarios [--json]
+goblin check <scenario> [--var k=v]                 run SQL invariants against current data
 goblin mcp                                          MCP server on stdio
 ```
 
-`run` exits 0 on pass, 1 on an invariant violation and 2 on errors, so it drops into CI.
+`<scenario>` is a path or a name in `scenarios/`. Every command takes `--json` (errors too) and `-C <project dir>`. Exit codes: 0 pass, 1 invariant violated, 2 error, so `run` drops into CI.
 
 ## Limits (honest)
 
@@ -156,6 +157,8 @@ goblin mcp                                          MCP server on stdio
 - **Races decided inside one process** (two threads sharing memory, no database round trip in between) are out of reach.
 - **Steering adds latency** (up to `gather_ms` per statement while others could compete). Don't point production traffic at it.
 - **Not deterministic.** Measured reproduction rates instead.
+- **Keyword-level SQL knowledge.** goblin classifies statements by keywords (`UPDATE`, `SELECT … FOR UPDATE`…), so a write hidden inside a SQL function call looks like a read to `defer_writes`; `random` still reaches it.
+- **Every connection on the proxy is steered during a run**, including background workers and health checks. Use a separate proxy (and `steer.targets`) to leave some traffic alone.
 
 ## License
 

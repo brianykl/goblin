@@ -87,7 +87,14 @@ pub async fn run(ctx: &ProjectCtx) -> DoctorReport {
         }
     }
 
-    let daemon = crate::service::Backend::acquire_status(ctx).await;
+    let host = match crate::service::remote_status(ctx).await {
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            push("goblin host", false, format!("{e:#}"));
+            None
+        }
+        None => None,
+    };
     for p in &ctx.project.proxies {
         match tcp_ok(&p.upstream).await {
             Ok(()) => push(
@@ -102,11 +109,11 @@ pub async fn run(ctx: &ProjectCtx) -> DoctorReport {
             ),
         }
         let held = tcp_ok(&p.listen).await.is_ok();
-        match (&daemon, held) {
-            (Some(_), true) => push(
+        match (&host, held) {
+            (Some(h), true) => push(
                 &format!("proxy {} listen", p.name),
                 true,
-                format!("{} served by `goblin up`", p.listen),
+                format!("{} served by goblin (pid {})", p.listen, h.pid),
             ),
             (None, true) => {
                 push(
@@ -126,19 +133,12 @@ pub async fn run(ctx: &ProjectCtx) -> DoctorReport {
             ),
         }
     }
-    if let Some(status) = &daemon {
-        let total = status
-            .get("connections_total")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let open = status
-            .get("connections_open")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+    if let Some(h) = &host {
+        let (total, open) = (h.connections_total, h.connections_open);
         push(
             "app traffic",
             total > 0,
-            format!("`goblin up` has seen {total} connections ({open} open)"),
+            format!("goblin has seen {total} connections ({open} open)"),
         );
         if total == 0 {
             hints.push("no connections have reached goblin yet: point the app's database host/port at the proxy listen address and restart it".into());

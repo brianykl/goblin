@@ -14,13 +14,14 @@ mod report;
 mod runner;
 mod sched;
 mod service;
+mod sql;
 mod template;
 mod workload;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::ProjectCtx;
-use serde_json::Value;
+use runner::Status;
 use service::{Backend, Request};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +32,9 @@ struct Cli {
     /// Project directory containing goblin.toml (default: discovered from the scenario/run path or the current directory).
     #[arg(long, short = 'C', global = true)]
     project: Option<PathBuf>,
+    /// Print machine-readable JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -52,14 +56,12 @@ enum Cmd {
         force: bool,
     },
     /// Check database, upstreams, app and whether app traffic reaches goblin.
-    Doctor {
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor,
     /// Keep the proxies open (pass-through between runs) and serve other goblin commands.
     Up,
     /// Run a scenario for one or more seeds; stops at the first invariant violation.
     Run {
+        /// Scenario file, or a name in scenarios/ (`buy_race` for scenarios/buy_race.toml).
         scenario: PathBuf,
         #[arg(long)]
         seed: Option<u64>,
@@ -68,16 +70,12 @@ enum Cmd {
         /// Keep running seeds after a failure.
         #[arg(long)]
         keep_going: bool,
-        #[arg(long)]
-        json: bool,
     },
     /// Re-run a saved run and report how often it reproduces.
     Replay {
         run_dir: PathBuf,
         #[arg(long, default_value_t = 10)]
         times: u32,
-        #[arg(long)]
-        json: bool,
     },
     /// Minimize a failing run.
     Shrink {
@@ -85,8 +83,6 @@ enum Cmd {
         /// Runs per candidate before deciding it no longer fails.
         #[arg(long, default_value_t = 5)]
         tries: u32,
-        #[arg(long)]
-        json: bool,
     },
     /// Readable timeline of a run.
     Explain {
@@ -100,16 +96,9 @@ enum Cmd {
         /// Template variables, e.g. --var item_id=42
         #[arg(long = "var", value_parser = parse_kv)]
         vars: Vec<(String, String)>,
-        #[arg(long)]
-        json: bool,
     },
-    /// Validate a scenario file without running it.
-    Validate { scenario: PathBuf },
-    /// List scenarios in scenarios/.
-    Scenarios {
-        #[arg(long)]
-        json: bool,
-    },
+    /// List and validate the scenarios in scenarios/.
+    Scenarios,
     /// Start the MCP server on stdio (for Claude and other agents).
     Mcp,
 }
@@ -130,28 +119,76 @@ fn project_for(cli_project: &Option<PathBuf>, hint: Option<&Path>) -> Result<Pro
         return ProjectCtx::load(&file);
     }
     let start = hint
+        .filter(|h| h.exists())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     ProjectCtx::discover(&start)
 }
 
-fn print_json(v: &impl serde::Serialize) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap());
+/// 0 pass, 1 invariant violated, 2 error.
+fn exit_code(s: Status) -> ExitCode {
+    match s {
+        Status::Pass => ExitCode::SUCCESS,
+        Status::InvariantViolated => ExitCode::from(1),
+        Status::Error => ExitCode::from(2),
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = cli.json;
     match real_main(cli).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("goblin: {e:#}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "error": format!("{e:#}")})
+                );
+            } else {
+                eprintln!("goblin: {e:#}");
+            }
             ExitCode::from(2)
         }
     }
 }
 
+/// Print a result as JSON or as text.
+struct Out {
+    json: bool,
+}
+
+impl Out {
+    fn emit<T: serde::Serialize>(&self, v: &T, human: impl FnOnce(&T) -> String) {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(v).unwrap());
+        } else {
+            print!("{}", human(v));
+        }
+    }
+
+    /// Progress lines go to stderr, and only for humans.
+    fn progress(&self) -> impl Fn(&str) + Sync + use<> {
+        let quiet = self.json;
+        move |m: &str| {
+            if !quiet {
+                eprintln!("  {m}");
+            }
+        }
+    }
+}
+
+async fn backend(ctx: &ProjectCtx, out: &Out) -> Result<Backend> {
+    let b = Backend::acquire(ctx).await?;
+    if b.is_remote() && !out.json {
+        eprintln!("goblin: using the goblin that owns the proxies");
+    }
+    Ok(b)
+}
+
 async fn real_main(cli: Cli) -> Result<ExitCode> {
+    let out = Out { json: cli.json };
     match &cli.cmd {
         Cmd::Init {
             db,
@@ -161,34 +198,30 @@ async fn real_main(cli: Cli) -> Result<ExitCode> {
         } => {
             let dir = cli.project.clone().unwrap_or_else(|| PathBuf::from("."));
             let r = init::init(&dir, db.clone(), app.clone(), *port, *force)?;
-            for w in &r.wrote {
-                println!("wrote {w}");
-            }
-            for n in &r.notes {
-                println!("note: {n}");
-            }
-            println!("\nnext:");
-            match &r.app_db_url {
-                Some(u) => println!("  1. point your app's database at goblin: {u}"),
-                None => println!(
-                    "  1. edit goblin.toml, then point your app's database host/port at the proxy listen address"
-                ),
-            }
-            println!("  2. goblin up            # keeps the proxy open; leave it running");
-            println!("  3. goblin doctor        # confirms the app's traffic reaches goblin");
-            println!(
-                "  4. edit scenarios/example.toml, then: goblin run scenarios/example.toml --runs 50"
-            );
+            out.emit(&r, |r| {
+                let mut s = String::new();
+                for w in &r.wrote {
+                    s += &format!("wrote {w}\n");
+                }
+                for n in &r.notes {
+                    s += &format!("note: {n}\n");
+                }
+                s += "\nnext:\n";
+                s += &match &r.app_db_url {
+                    Some(u) => format!("  1. point your app's database at goblin: {u}\n"),
+                    None => "  1. edit goblin.toml, then point your app's database host/port at the proxy listen address\n".into(),
+                };
+                s += "  2. goblin up              # owns the proxy; leave it running\n";
+                s += "  3. goblin doctor          # confirms the app's traffic reaches goblin\n";
+                s += "  4. edit scenarios/example.toml, then: goblin run example --runs 50\n";
+                s
+            });
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Doctor { json } => {
+        Cmd::Doctor => {
             let ctx = project_for(&cli.project, None)?;
             let r = doctor::run(&ctx).await;
-            if *json {
-                print_json(&r)
-            } else {
-                print!("{}", doctor::render_human(&r))
-            }
+            out.emit(&r, doctor::render_human);
             Ok(if r.ok {
                 ExitCode::SUCCESS
             } else {
@@ -208,181 +241,127 @@ async fn real_main(cli: Cli) -> Result<ExitCode> {
             seed,
             runs,
             keep_going,
-            json,
         } => {
             let ctx = project_for(&cli.project, Some(scenario))?;
-            // Validate early for a clean error before binding ports.
-            config::Scenario::load(scenario, &ctx)?;
-            let backend = Backend::acquire(&ctx).await?;
-            if backend.is_remote() && !json {
-                eprintln!("goblin: using the running `goblin up` daemon");
-            }
-            let quiet = *json;
-            let progress = move |m: &str| {
-                if !quiet {
-                    eprintln!("  {m}");
-                }
-            };
+            let scenario = ctx.resolve_scenario(scenario)?;
+            // Validate before binding ports, for a clean error.
+            config::Scenario::load(&scenario, &ctx)?;
             let req = Request::Run(ops::RunArgs {
-                scenario: scenario.clone(),
+                scenario,
                 seed: *seed,
                 runs: *runs,
                 keep_going: *keep_going,
             });
-            let v = backend.call(&req, &progress).await?;
+            let v = backend(&ctx, &out)
+                .await?
+                .call(&req, &out.progress())
+                .await?;
             let rep: ops::CampaignReport = serde_json::from_value(v)?;
-            if *json {
-                print_json(&rep);
-            } else {
-                if rep.runs > 1 {
-                    println!(
-                        "{} runs, {} failed, {} errors ({} ms)",
-                        rep.runs, rep.failures, rep.errors, rep.duration_ms
-                    );
-                }
-                print!("{}", report::render_human(&rep.report));
-            }
-            Ok(match rep.status.as_str() {
-                "pass" => ExitCode::SUCCESS,
-                "fail" => ExitCode::from(1),
-                _ => ExitCode::from(2),
-            })
+            out.emit(&rep, report::render_campaign);
+            Ok(exit_code(rep.status))
         }
-        Cmd::Replay {
-            run_dir,
-            times,
-            json,
-        } => {
+        Cmd::Replay { run_dir, times } => {
             let ctx = project_for(&cli.project, Some(run_dir))?;
-            let run_dir = &ops::resolve_run_dir(&ctx, run_dir);
-            let backend = Backend::acquire(&ctx).await?;
-            let v = backend
-                .call(
-                    &Request::Replay {
-                        run_dir: run_dir.clone(),
-                        times: *times,
-                    },
-                    &|_| {},
-                )
+            let run_dir = ops::resolve_run_dir(&ctx, run_dir);
+            let req = Request::Replay {
+                run_dir,
+                times: *times,
+            };
+            let v = backend(&ctx, &out)
+                .await?
+                .call(&req, &out.progress())
                 .await?;
             let rep: ops::ReplayReport = serde_json::from_value(v)?;
-            if *json {
-                print_json(&rep);
-            } else {
-                println!(
-                    "reproduced {} (seed {}) {}",
-                    rep.rate,
-                    rep.seed,
-                    rep.violations_seen.join(", ")
+            out.emit(&rep, |r| {
+                let mut s = format!(
+                    "reproduced {} (seed {}) {}\n",
+                    r.rate,
+                    r.seed,
+                    r.violations_seen.join(", ")
                 );
-                for e in &rep.errors {
-                    println!("  error: {e}");
+                for e in &r.errors {
+                    s += &format!("  error: {e}\n");
                 }
-            }
+                s
+            });
             Ok(if rep.reproduced > 0 {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
             })
         }
-        Cmd::Shrink {
-            run_dir,
-            tries,
-            json,
-        } => {
+        Cmd::Shrink { run_dir, tries } => {
             let ctx = project_for(&cli.project, Some(run_dir))?;
-            let run_dir = &ops::resolve_run_dir(&ctx, run_dir);
-            let backend = Backend::acquire(&ctx).await?;
-            let quiet = *json;
-            let progress = move |m: &str| {
-                if !quiet {
-                    eprintln!("  {m}");
-                }
+            let run_dir = ops::resolve_run_dir(&ctx, run_dir);
+            let req = Request::Shrink {
+                run_dir,
+                tries: *tries,
             };
-            let v = backend
-                .call(
-                    &Request::Shrink {
-                        run_dir: run_dir.clone(),
-                        tries: *tries,
-                    },
-                    &progress,
-                )
+            let v = backend(&ctx, &out)
+                .await?
+                .call(&req, &out.progress())
                 .await?;
             let rep: ops::ShrinkReport = serde_json::from_value(v)?;
-            if *json {
-                print_json(&rep);
-            } else {
-                println!("original: {}", rep.original);
-                println!(
-                    "minimal:  {}  (seed {}, reproduces {})",
-                    rep.minimal, rep.seed, rep.reproduction
-                );
-                println!("runs used: {}", rep.runs_used);
-                println!("saved: {}", rep.run_dir);
-                println!("next: {}", rep.next);
-            }
+            out.emit(&rep, |r| {
+                format!(
+                    "original: {}\nminimal:  {}  (seed {}, reproduces {})\nruns used: {}\nsaved: {}\nnext: {}\n",
+                    r.original, r.minimal, r.seed, r.reproduction, r.runs_used, r.run_dir, r.next
+                )
+            });
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Explain { run_dir, lines } => {
             let ctx = project_for(&cli.project, Some(run_dir))?;
-            print!(
-                "{}",
-                ops::explain(&ops::resolve_run_dir(&ctx, run_dir), *lines)?
-            );
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Check {
-            scenario,
-            vars,
-            json,
-        } => {
-            let ctx = project_for(&cli.project, Some(scenario))?;
-            let vars = vars.iter().cloned().collect();
-            let r = ops::check(&ctx, scenario, &vars).await?;
-            if *json {
-                print_json(&r);
+            let dir = ops::resolve_run_dir(&ctx, run_dir);
+            if out.json {
+                // The machine-readable timeline is the history itself.
+                let h = runner::load_history(&dir)?;
+                println!("{}", serde_json::to_string_pretty(&h)?);
             } else {
-                for c in &r.results {
-                    println!(
-                        "{} {} {}",
-                        if c.ok { "✓" } else { "✗" },
-                        c.invariant,
-                        c.detail.clone().unwrap_or_default()
-                    );
-                }
+                print!("{}", ops::explain(&dir, *lines)?);
             }
-            Ok(if r.status == "pass" {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            })
-        }
-        Cmd::Validate { scenario } => {
-            let ctx = project_for(&cli.project, Some(scenario))?;
-            let s = config::Scenario::load(scenario, &ctx)?;
-            println!("ok: {} — {}", s.name, ops::describe(&s));
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Scenarios { json } => {
+        Cmd::Check { scenario, vars } => {
+            let ctx = project_for(&cli.project, Some(scenario))?;
+            let scenario = ctx.resolve_scenario(scenario)?;
+            let vars = vars.iter().cloned().collect();
+            let r = ops::check(&ctx, &scenario, &vars).await?;
+            out.emit(&r, |r| {
+                r.results
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} {} {}\n",
+                            if c.ok { "✓" } else { "✗" },
+                            c.invariant,
+                            c.detail.clone().unwrap_or_default()
+                        )
+                    })
+                    .collect()
+            });
+            Ok(exit_code(r.status))
+        }
+        Cmd::Scenarios => {
             let ctx = project_for(&cli.project, None)?;
             let list = ops::list_scenarios(&ctx);
-            if *json {
-                print_json(&list);
-            } else if list.is_empty() {
-                println!("no scenarios in {}", ctx.scenarios_dir().display());
-            } else {
-                for s in &list {
-                    let path = s.get("path").and_then(Value::as_str).unwrap_or("");
-                    match s.get("error").and_then(Value::as_str) {
-                        Some(e) => println!("✗ {path}: {e}"),
-                        None => println!(
-                            "  {path}: {}",
-                            s.get("plan").and_then(Value::as_str).unwrap_or("")
-                        ),
-                    }
+            out.emit(&list, |list| {
+                if list.is_empty() {
+                    return format!("no scenarios in {}\n", ctx.scenarios_dir().display());
                 }
-            }
-            Ok(ExitCode::SUCCESS)
+                list.iter()
+                    .map(|s| match &s.error {
+                        Some(e) => format!("✗ {}: {e}\n", s.path),
+                        None => format!("  {}: {}\n", s.path, s.plan.as_deref().unwrap_or("")),
+                    })
+                    .collect()
+            });
+            let bad = list.iter().any(|s| s.error.is_some());
+            Ok(if bad {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Cmd::Mcp => {
             let ctx = project_for(&cli.project, None).context("loading project for MCP")?;

@@ -1,8 +1,8 @@
 //! Compact reports for agents (JSON) and the same data rendered for humans.
 
 use crate::history::{Event, Stamped};
-use crate::pgwire::compact_sql;
 use crate::runner::{RunResult, Status, Violation};
+use crate::sql::{compact as compact_sql, is_noise, is_tx_control, is_tx_end};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -131,43 +131,6 @@ pub fn build(scenario: &str, r: &RunResult, run_dir: &str, focus: &[String]) -> 
     }
 }
 
-fn is_noise(sql: &str) -> bool {
-    let s = sql.trim().to_ascii_lowercase();
-    s.is_empty()
-        || s == "select 1"
-        || s.starts_with("set ")
-        || s.starts_with("show ")
-        || s.starts_with("discard")
-        || s.starts_with("reset ")
-        || s.starts_with("deallocate")
-        || s.contains("pg_catalog")
-        || s.contains("information_schema")
-        || s.contains("from pg_type")
-        || s.contains("typname")
-}
-
-fn first_word(sql: &str) -> String {
-    sql.trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn is_tx_control(sql: &str) -> bool {
-    matches!(
-        first_word(sql).as_str(),
-        "begin" | "start" | "commit" | "end" | "rollback" | "abort"
-    )
-}
-
-fn is_tx_end(sql: &str) -> bool {
-    matches!(
-        first_word(sql).as_str(),
-        "commit" | "end" | "rollback" | "abort"
-    )
-}
-
 /// Does this statement mention one of the focus tables (as a whole word)?
 fn mentions(sql: &str, tables: &[String]) -> bool {
     let s = sql.to_ascii_lowercase();
@@ -277,6 +240,19 @@ pub fn interleaving(history: &[Stamped], max: usize, focus: &[String]) -> Vec<St
     out
 }
 
+/// Human rendering of a multi-seed campaign: a summary line, then its key run.
+pub fn render_campaign(c: &crate::ops::CampaignReport) -> String {
+    let mut s = String::new();
+    if c.runs > 1 {
+        s.push_str(&format!(
+            "{} runs, {} failed, {} errors ({} ms)\n",
+            c.runs, c.failures, c.errors, c.duration_ms
+        ));
+    }
+    s.push_str(&render_human(&c.report));
+    s
+}
+
 /// Human rendering of a single run report.
 pub fn render_human(r: &Report) -> String {
     let mut s = String::new();
@@ -293,8 +269,8 @@ pub fn render_human(r: &Report) -> String {
         s.push_str(&format!("  error: {e}\n"));
     }
     for (k, m) in &r.requests {
-        let parts: Vec<String> = m.iter().map(|(st, n)| format!("{st}×{n}")).collect();
-        s.push_str(&format!("  {k}: {}\n", parts.join(" ")));
+        let parts: Vec<String> = m.iter().map(|(st, n)| format!("{n}× {st}")).collect();
+        s.push_str(&format!("  {k}: {}\n", parts.join(", ")));
     }
     let strat =
         r.db.strategy

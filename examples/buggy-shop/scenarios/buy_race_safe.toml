@@ -2,7 +2,7 @@ name = "buy_race_safe"
 description = "Two buyers race for the last unit of an item using the fixed endpoint."
 
 [[setup]]
-sql = "insert into items (name, stock) values ('race-' || {{seed}}, 1) returning id as item_id"
+sql = "insert into items (name, stock) values ('race-' || {{run}}, 1) returning id as item_id"
 
 [[actor]]
 name = "buyer"

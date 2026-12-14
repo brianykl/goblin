@@ -39,11 +39,6 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fault: Option<String>,
     },
-    /// A PCT priority change point fired.
-    PriorityChange {
-        conn: u64,
-        seq: u64,
-    },
     ReqStart {
         actor: String,
         inst: u32,

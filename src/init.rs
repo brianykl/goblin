@@ -76,6 +76,7 @@ pub fn guess_db(dir: &Path) -> Guess {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct InitResult {
     pub wrote: Vec<String>,
     pub app_db_url: Option<String>,
@@ -182,7 +183,7 @@ upstream = "{upstream}"
 }
 
 const EXAMPLE_SCENARIO: &str = r#"# A check-then-act race: several clients try to take the last unit of something.
-# Edit the SQL and requests for your app, then: goblin run scenarios/example.toml --runs 50
+# Edit the SQL and requests for your app, then: goblin run example --runs 50
 
 name = "example_race"
 description = "N clients buy the last unit of one item at the same time"
@@ -218,8 +219,7 @@ name = "one_winner"
 responses = { actor = "buyer", status = "2xx", max = 1 }
 
 [steer]
-strategy = "auto"  # auto | defer_writes | random | pct | off
-depth = 2          # pct: ordering constraints the bug needs; 2 covers most check-then-act races
+strategy = "auto"  # auto | defer_writes | random | off
 
 # [faults]
 # latency_ms = [0, 50]

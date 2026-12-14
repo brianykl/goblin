@@ -20,8 +20,6 @@ use std::time::Duration;
 pub struct Plan {
     pub seed: u64,
     pub scenario: Scenario,
-    /// PCT's k: expected steered steps per run.
-    pub expected_steps: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +37,16 @@ pub enum Status {
     Pass,
     InvariantViolated,
     Error,
+}
+
+impl Status {
+    pub fn mark(self) -> &'static str {
+        match self {
+            Status::Pass => "✓",
+            Status::InvariantViolated => "✗",
+            Status::Error => "!",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,10 +185,9 @@ impl Runner {
         // Setup (not steered: the scheduler run has not begun).
         let mut vars: Vars = scn.vars.clone();
         vars.insert("seed".into(), plan.seed.to_string());
-        vars.insert(
-            "run".into(),
-            format!("{}-{}", plan.seed, started.elapsed().as_nanos() % 1_000_000),
-        );
+        // Unique per run, also across replays of the same seed: for keys and names.
+        let nonce = run_nonce();
+        vars.insert("run".into(), format!("{}-{nonce}", plan.seed));
         for (i, h) in scn.setup.iter().enumerate() {
             match self
                 .hook(&wctx, db.as_ref(), h, &vars, &format!("setup[{i}]"))
@@ -202,13 +209,12 @@ impl Runner {
                 seed: plan.seed,
                 steer: scn.steer.clone(),
                 faults: scn.faults.clone(),
-                expected_steps: plan.expected_steps,
                 steer_targets,
                 fault_targets,
             },
             history.clone(),
         );
-        let outcomes = workload::run_actors(wctx.clone(), scn, &vars, plan.seed).await;
+        let outcomes = workload::run_actors(wctx.clone(), scn, &vars, plan.seed, nonce).await;
         let stats = self.engine.sched.end().await;
         let outcomes = match outcomes {
             Ok(o) => o,
@@ -332,7 +338,9 @@ impl Runner {
     }
 }
 
-async fn check_invariant(
+/// Check one invariant after a run. `Ok(Some)` is a violation; `Err` means it could not be
+/// evaluated (bad SQL, missing variable, no database).
+pub async fn check_invariant(
     inv: &Invariant,
     db: Option<&Db>,
     vars: &Vars,
@@ -412,6 +420,15 @@ fn status_matches(class: &str, o: &Outcome) -> bool {
 // ---------------------------------------------------------------------------
 // Run output on disk
 // ---------------------------------------------------------------------------
+
+fn run_nonce() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    (t % 1_000_000_000).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
+}
 
 pub fn timestamp() -> String {
     // Seconds since epoch rendered as UTC YYYYMMDD-HHMMSS without a date crate.

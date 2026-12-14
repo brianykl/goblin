@@ -2,7 +2,7 @@ name = "buy_rush"
 description = "Eight buyers, some browsing first, rush the last unit under database latency and resets. Shrinks to the two-buyer race."
 
 [[setup]]
-sql = "insert into items (name, stock) values ('rush-' || {{seed}}, 1) returning id as item_id"
+sql = "insert into items (name, stock) values ('rush-' || {{run}}, 1) returning id as item_id"
 
 [[actor]]
 name = "browser"

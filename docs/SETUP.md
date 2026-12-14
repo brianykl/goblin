@@ -7,7 +7,9 @@ app ──► goblin proxy (listen) ──► Postgres (upstream)
 goblin ─────────── direct (db.url) ───────────► Postgres     setup + invariants
 ```
 
-Run `goblin up` once and leave it running: with no scenario active it is a plain pass-through, so your app keeps working normally, and every `goblin run`/`replay`/`shrink` reuses it. Without `goblin up`, each command binds the proxy ports itself and the app reconnects on the first run (most pools do this automatically, but the first run can be slow).
+Run `goblin up` once and leave it running: with no scenario active it is a plain pass-through, so your app keeps working normally, and every `goblin run`/`replay`/`shrink` (and the MCP server) sends its work to it. Exactly one goblin process owns the proxy ports, whichever started first; the others reach it on `control.listen` (default `127.0.0.1:15400`) and refuse if it serves a different project. Without `goblin up`, a `run` owns the ports only while it runs, and the app reconnects on the first run (most pools do this automatically, but the first run can be slow).
+
+Two projects at once need different proxy ports *and* different `control.listen` addresses.
 
 `goblin doctor` tells you whether traffic is actually reaching goblin. If a run reports `no database statements passed through goblin`, the app is still talking to Postgres directly.
 
@@ -157,11 +159,11 @@ http = { method = "POST", path = "/buy", headers = { Authorization = "Bearer {{t
 - run: docker compose up -d --wait
 - run: goblin up &
 - run: ./start-app.sh &   # with DATABASE_URL pointing at goblin
-- run: goblin run scenarios/buy_race.toml --runs 100 --json > goblin.json
+- run: goblin run buy_race --runs 100 --json > goblin.json
 ```
 
 `goblin run` exits 1 when an invariant is violated.
 
 ## Safety
 
-goblin is for local and CI stacks. Steering adds latency and faults break connections, so never point production traffic or production databases at it. Setup SQL and invariants run with the credentials in `[db] url`.
+goblin is for local and CI stacks. The control address accepts requests (including scenarios with `exec` steps) from any local process, so keep it on `127.0.0.1`. Steering adds latency and faults break connections, so never point production traffic or production databases at it. Setup SQL and invariants run with the credentials in `[db] url`.

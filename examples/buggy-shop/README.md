@@ -15,11 +15,11 @@ goblin up &                        # proxy 127.0.0.1:15432 → 54329
 uv run app.py &                    # app on 127.0.0.1:8077, DATABASE_URL → goblin
 goblin doctor
 
-goblin run scenarios/buy_race.toml --runs 50
-goblin run scenarios/buy_race_unsteered.toml --runs 50 --keep-going   # baseline: timing luck only
-goblin run scenarios/buy_race_safe.toml --runs 50
-goblin run scenarios/double_charge.toml --runs 20
-goblin run scenarios/buy_rush.toml --runs 20      # then: goblin shrink <run_dir>
+goblin run buy_race --runs 50
+goblin run buy_race_unsteered --runs 50 --keep-going   # baseline: timing luck only
+goblin run buy_race_safe --runs 50
+goblin run double_charge --runs 20
+goblin run buy_rush --runs 20      # then: goblin shrink <run_dir>
 ```
 
 Stop everything with `docker compose down -v` and Ctrl-C (or `kill %1 %2`).

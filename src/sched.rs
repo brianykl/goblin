@@ -9,11 +9,13 @@
 //! 2. **Gathers** contenders: a lone waiting step is held up to `gather_ms` when another
 //!    workload request is in flight or another connection was recently active, because a
 //!    competing statement is probably about to arrive.
-//! 3. **Chooses** among waiting connections by strategy. With PCT each connection gets a
-//!    random priority, the highest-priority waiting connection always goes next, and at
-//!    `depth - 1` random step numbers the running connection's priority drops to the bottom.
-//!    A bug that needs `d` ordering constraints is found with probability at least
-//!    `1 / (n * k^(d-1))` per run (n connections, k steps), independent of timing luck.
+//! 3. **Chooses** among waiting connections by strategy. `defer_writes` releases reads
+//!    before writes (every transaction reads the old state, the interleaving behind
+//!    oversells, lost updates and write skew); `random` picks any waiting connection.
+//!
+//! Steering is best effort, not a model checker: which statements are waiting at a given
+//! moment still depends on timing, so a seed fixes goblin's choices but not the app's.
+//! Reports state reproduction rates for that reason.
 //!
 //! Fault decisions (latency, reset, lost commit acknowledgement) are made here too, from a
 //! separate seeded stream so that adding a fault does not reshuffle the schedule.
@@ -23,6 +25,7 @@
 
 use crate::config::{Faults, Steer, Strategy};
 use crate::history::{Event, History};
+use crate::sql::Effects;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -81,8 +84,6 @@ pub struct RunPlan {
     pub seed: u64,
     pub steer: Steer,
     pub faults: Faults,
-    /// Estimated number of contended decisions in a run (PCT's `k`), used to place change points.
-    pub expected_steps: u64,
     /// Proxy names whose statements are steered.
     pub steer_targets: Vec<String>,
     /// Proxy names that receive faults.
@@ -99,16 +100,14 @@ pub struct RunStats {
     pub contended: u64,
     pub max_held_ms: u64,
     pub faults: u64,
-    pub change_points: Vec<u64>,
-    /// The strategy this run actually used (`auto` resolves to `pct` or `random`).
+    /// The strategy this run actually used (`auto` resolves to a concrete one per seed).
     pub strategy: Option<Strategy>,
 }
 
 struct Pending {
     conn: ConnId,
     sql: String,
-    is_commit: bool,
-    expects_ready: u32,
+    fx: Effects,
     arrived: Instant,
     reply: oneshot::Sender<Decision>,
 }
@@ -117,7 +116,8 @@ struct Pending {
 struct ConnState {
     target: String,
     steered: bool,
-    priority: Option<i64>,
+    /// Released steps whose completion (ReadyForQuery, or any reply after a Flush) is
+    /// still due.
     outstanding: u32,
     released_at: Option<Instant>,
     last_activity: Option<Instant>,
@@ -134,7 +134,6 @@ struct ActiveRun {
     fault_rng: ChaCha8Rng,
     steer_targets: HashSet<String>,
     fault_targets: HashSet<String>,
-    change_points: Vec<u64>,
     seq: u64,
     stats: RunStats,
     seen: HashSet<ConnId>,
@@ -174,32 +173,19 @@ impl Core {
         self.flush_all();
         let mut sched_rng = stream(plan.seed, "sched");
         let fault_rng = stream(plan.seed, "faults");
-        let k = plan.expected_steps.max(1);
         let strategy = match plan.steer.strategy {
-            Strategy::Auto => match sched_rng.gen_range(0..4) {
-                0 | 1 => Strategy::DeferWrites,
-                2 => Strategy::Random,
-                _ => Strategy::Pct,
-            },
-            s => s,
-        };
-        let mut change_points: Vec<u64> = Vec::new();
-        if strategy == Strategy::Pct {
-            let want = (plan.steer.depth.saturating_sub(1) as u64).min(k);
-            while (change_points.len() as u64) < want {
-                let c = sched_rng.gen_range(1..=k);
-                if !change_points.contains(&c) {
-                    change_points.push(c);
+            // Mostly the strategy that finds check-then-act races; sometimes any order, to
+            // reach interleavings where a write has to land between two reads.
+            Strategy::Auto => {
+                if sched_rng.gen_bool(0.75) {
+                    Strategy::DeferWrites
+                } else {
+                    Strategy::Random
                 }
             }
-            change_points.sort_unstable();
-        }
-        // Priorities are per run; forget old ones but keep connection bookkeeping.
-        for c in self.conns.values_mut() {
-            c.priority = None;
-        }
+            s => s,
+        };
         let stats = RunStats {
-            change_points: change_points.clone(),
             strategy: Some(strategy),
             ..Default::default()
         };
@@ -211,7 +197,6 @@ impl Core {
             history,
             sched_rng,
             fault_rng,
-            change_points,
             seq: 0,
             stats,
             seen: HashSet::new(),
@@ -259,12 +244,16 @@ impl Core {
         self.pending.retain(|p| p.conn != conn);
     }
 
-    pub fn ready(&mut self, conn: ConnId, status: u8, now: Instant) {
+    /// A released step completed. `status` is the transaction status from ReadyForQuery
+    /// (`None` when a step that ended with Flush got its reply).
+    pub fn ready(&mut self, conn: ConnId, status: Option<u8>, now: Instant) {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.outstanding = c.outstanding.saturating_sub(1);
-            c.in_tx = status != b'I';
-            if !c.in_tx {
-                c.dirty = false;
+            if let Some(status) = status {
+                c.in_tx = status != b'I';
+                if !c.in_tx {
+                    c.dirty = false;
+                }
             }
             c.last_activity = Some(now);
         }
@@ -300,8 +289,7 @@ impl Core {
         &mut self,
         conn: ConnId,
         sql: String,
-        is_commit: bool,
-        expects_ready: u32,
+        fx: Effects,
         now: Instant,
         reply: oneshot::Sender<Decision>,
     ) {
@@ -317,12 +305,12 @@ impl Core {
             run.plan.steer.strategy != Strategy::Off && run.steer_targets.contains(&c.target);
         *run.stats.conns.entry(c.target.clone()).or_default() += u64::from(run.seen.insert(conn));
         if !c.steered {
-            c.outstanding += expects_ready;
+            c.outstanding += 1;
             c.released_at = Some(now);
             c.last_activity = Some(now);
             let target = c.target.clone();
             let d = if run.fault_targets.contains(&target) {
-                decide_fault(&run.plan.faults, &mut run.fault_rng, is_commit)
+                decide_fault(&run.plan.faults, &mut run.fault_rng, c.commits(fx))
             } else {
                 Decision::FORWARD
             };
@@ -343,16 +331,10 @@ impl Core {
             let _ = reply.send(d);
             return;
         }
-        if c.priority.is_none() {
-            // Distinct-ish high priorities; change points use values below `depth`.
-            let base = run.plan.steer.depth as i64 + 1;
-            c.priority = Some(base + run.sched_rng.gen_range(0..1_000_000));
-        }
         self.pending.push(Pending {
             conn,
             sql,
-            is_commit,
-            expects_ready,
+            fx,
             arrived: now,
             reply,
         });
@@ -418,23 +400,19 @@ impl Core {
             // 3. Choose.
             let run = self.run.as_mut().unwrap();
             let pick = match run.strategy {
-                Strategy::Pct | Strategy::Auto => *eligible
-                    .iter()
-                    .max_by_key(|&&i| {
-                        self.conns
-                            .get(&self.pending[i].conn)
-                            .and_then(|c| c.priority)
-                            .unwrap_or(0)
-                    })
-                    .unwrap(),
-                Strategy::Random => eligible[run.sched_rng.gen_range(0..eligible.len())],
+                // `begin` resolved Auto to a concrete strategy.
+                Strategy::Random | Strategy::Auto => {
+                    eligible[run.sched_rng.gen_range(0..eligible.len())]
+                }
                 Strategy::DeferWrites => {
                     let conns = &self.conns;
                     let pending = &self.pending;
+                    // Would releasing this make writes visible or take locks? A COMMIT
+                    // only counts when its transaction wrote something.
                     let writes = |i: usize| {
                         let p = &pending[i];
                         let dirty = conns.get(&p.conn).is_some_and(|c| c.dirty);
-                        publishes_writes(&p.sql, dirty)
+                        p.fx.writes || (p.fx.commits && dirty)
                     };
                     let reads: Vec<usize> =
                         eligible.iter().copied().filter(|&i| !writes(i)).collect();
@@ -465,15 +443,13 @@ impl Core {
         let held = now.duration_since(p.arrived).as_millis() as u64;
         run.stats.max_held_ms = run.stats.max_held_ms.max(held);
         let d = if run.fault_targets.contains(&c.target) {
-            decide_fault(&run.plan.faults, &mut run.fault_rng, p.is_commit)
+            decide_fault(&run.plan.faults, &mut run.fault_rng, c.commits(p.fx))
         } else {
             Decision::FORWARD
         };
         if d != Decision::FORWARD {
             run.stats.faults += 1;
         }
-        let contended_now = !contenders.is_empty();
-        let writes = is_write(&p.sql) && !is_tx_end(&p.sql);
         run.history.push(Event::Step {
             target: c.target.clone(),
             conn: p.conn,
@@ -483,27 +459,11 @@ impl Core {
             contenders,
             fault: d.describe(),
         });
-        c.outstanding += p.expects_ready;
+        c.outstanding += 1;
         c.released_at = Some(now);
         c.last_activity = Some(now);
-        if writes {
-            c.dirty = true;
-        }
-        // PCT priority change point: the connection that just ran drops to the bottom.
-        // Change points are counted over contended decisions (where another connection was
-        // waiting), so `k` is the number of real choices rather than every statement.
-        if contended_now
-            && let Some(idx) = run
-                .change_points
-                .iter()
-                .position(|&cp| cp == run.stats.contended)
-        {
-            c.priority = Some(idx as i64 + 1);
-            run.history.push(Event::PriorityChange {
-                conn: p.conn,
-                seq: run.seq,
-            });
-        }
+        // A step that commits leaves the connection idle; `ready` clears `dirty` then.
+        c.dirty |= p.fx.writes;
         let _ = p.reply.send(d);
     }
 
@@ -513,72 +473,29 @@ impl Core {
     }
 }
 
-fn first_word(sql: &str) -> String {
-    sql.trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn is_tx_end(sql: &str) -> bool {
-    matches!(
-        first_word(sql).as_str(),
-        "commit" | "end" | "rollback" | "abort"
-    )
-}
-
-/// Would releasing this statement make writes visible or take locks? A COMMIT only counts
-/// when its transaction wrote something; a ROLLBACK never does.
-fn publishes_writes(sql: &str, dirty: bool) -> bool {
-    match first_word(sql).as_str() {
-        "commit" | "end" => dirty,
-        "rollback" | "abort" => false,
-        _ => is_write(sql),
+impl ConnState {
+    /// Does this step make a transaction durable? An explicit COMMIT, or a write outside
+    /// a transaction (autocommit). Either way, losing the reply leaves the client unsure.
+    fn commits(&self, fx: Effects) -> bool {
+        fx.commits || (fx.writes && !self.in_tx)
     }
 }
 
-/// Does this statement change data or take locks? Used by `defer_writes`.
-pub fn is_write(sql: &str) -> bool {
-    let s = sql.to_ascii_lowercase();
-    let first: String = s
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    match first.as_str() {
-        "" | "begin" | "start" | "show" | "set" | "explain" | "values" | "rollback" | "abort"
-        | "savepoint" | "release" => false,
-        "select" | "with" | "table" => [
-            " for update",
-            " for no key update",
-            " for share",
-            " for key share",
-            "insert ",
-            "update ",
-            "delete ",
-            "nextval(",
-        ]
-        .iter()
-        .any(|k| s.contains(k)),
-        _ => true,
-    }
-}
-
-fn decide_fault(f: &Faults, rng: &mut ChaCha8Rng, is_commit: bool) -> Decision {
+/// Every call draws the same number of values, so one decision never shifts the next.
+fn decide_fault(f: &Faults, rng: &mut ChaCha8Rng, commits: bool) -> Decision {
+    let (lat, lat_ms, reset, lose): (f64, u64, f64, f64) = (
+        rng.r#gen(),
+        rng.gen_range(f.latency_ms[0]..=f.latency_ms[1]),
+        rng.r#gen(),
+        rng.r#gen(),
+    );
     let mut d = Decision::FORWARD;
-    if f.latency_ms[1] > 0 {
-        let p = f.latency_probability.unwrap_or(1.0);
-        if rng.gen_bool(p.clamp(0.0, 1.0)) {
-            d.delay_ms = rng.gen_range(f.latency_ms[0]..=f.latency_ms[1]);
-        }
+    if f.latency_ms[1] > 0 && lat < f.latency_probability.unwrap_or(1.0) {
+        d.delay_ms = lat_ms;
     }
-    if f.reset_probability > 0.0 && rng.gen_bool(f.reset_probability.clamp(0.0, 1.0)) {
+    if reset < f.reset_probability {
         d.action = Action::Reset;
-    } else if is_commit
-        && f.lost_commit_probability > 0.0
-        && rng.gen_bool(f.lost_commit_probability.clamp(0.0, 1.0))
-    {
+    } else if commits && lose < f.lost_commit_probability {
         d.action = Action::LoseAck;
     }
     d
@@ -601,13 +518,12 @@ pub enum Msg {
     Step {
         conn: ConnId,
         sql: String,
-        is_commit: bool,
-        expects_ready: u32,
+        fx: Effects,
         reply: oneshot::Sender<Decision>,
     },
     Ready {
         conn: ConnId,
-        status: u8,
+        status: Option<u8>,
     },
     Chunk {
         target: String,
@@ -650,10 +566,9 @@ impl Scheduler {
                     Msg::Step {
                         conn,
                         sql,
-                        is_commit,
-                        expects_ready,
+                        fx,
                         reply,
-                    } => core.step(conn, sql, is_commit, expects_ready, now, reply),
+                    } => core.step(conn, sql, fx, now, reply),
                     Msg::Ready { conn, status } => core.ready(conn, status, now),
                     Msg::Chunk {
                         target,
@@ -673,19 +588,12 @@ impl Scheduler {
         let _ = self.tx.send(m);
     }
 
-    pub async fn step(
-        &self,
-        conn: ConnId,
-        sql: String,
-        is_commit: bool,
-        expects_ready: u32,
-    ) -> Decision {
+    pub async fn step(&self, conn: ConnId, sql: String, fx: Effects) -> Decision {
         let (reply, rx) = oneshot::channel();
         self.send(Msg::Step {
             conn,
             sql,
-            is_commit,
-            expects_ready,
+            fx,
             reply,
         });
         rx.await.unwrap_or(Decision::FORWARD)
@@ -716,16 +624,14 @@ impl Scheduler {
 mod tests {
     use super::*;
 
-    fn plan(strategy: Strategy, depth: u32, seed: u64) -> RunPlan {
+    fn plan(strategy: Strategy, seed: u64) -> RunPlan {
         RunPlan {
             seed,
             steer: Steer {
                 strategy,
-                depth,
                 ..Default::default()
             },
             faults: Faults::default(),
-            expected_steps: 6,
             steer_targets: vec!["pg".into()],
             fault_targets: vec![],
         }
@@ -754,7 +660,8 @@ mod tests {
         }
         fn arrive(&mut self, conn: ConnId, sql: &str) {
             let (tx, rx) = oneshot::channel();
-            self.core.step(conn, sql.into(), false, 1, self.now, tx);
+            self.core
+                .step(conn, sql.into(), Effects::of(sql), self.now, tx);
             self.replies.push((conn, sql.into(), rx));
         }
         /// Advance time and collect released steps (and complete them instantly).
@@ -766,7 +673,7 @@ mod tests {
                 match rx.try_recv() {
                     Ok(_) => {
                         self.order.push((c, s));
-                        self.core.ready(c, b'I', self.now);
+                        self.core.ready(c, Some(b'I'), self.now);
                     }
                     Err(_) => still.push((c, s, rx)),
                 }
@@ -779,7 +686,7 @@ mod tests {
     /// Two buyers each do SELECT then UPDATE. Returns whether both SELECTs ran before
     /// either UPDATE (the oversell interleaving).
     fn oversell_run(strategy: Strategy, seed: u64) -> bool {
-        let mut sim = Sim::new(plan(strategy, 2, seed), &[1, 2]);
+        let mut sim = Sim::new(plan(strategy, seed), &[1, 2]);
         sim.arrive(1, "select");
         sim.arrive(2, "select");
         for _ in 0..200 {
@@ -804,26 +711,34 @@ mod tests {
     }
 
     #[test]
-    fn pct_finds_the_oversell_interleaving_often() {
-        let hits = (0..200).filter(|&s| oversell_run(Strategy::Pct, s)).count();
-        // Depth-2 bug, k=6 steps: PCT guarantees >= 1/(2*6) per run; in practice much higher.
-        assert!(hits >= 200 / 12, "pct hit {hits}/200");
-        assert!(hits < 200, "pct should not hit every time, hit {hits}/200");
+    fn defer_writes_always_finds_the_oversell_interleaving() {
+        let hits = (0..50)
+            .filter(|&s| oversell_run(Strategy::DeferWrites, s))
+            .count();
+        assert_eq!(hits, 50);
+    }
+
+    #[test]
+    fn random_finds_it_sometimes() {
+        let hits = (0..200)
+            .filter(|&s| oversell_run(Strategy::Random, s))
+            .count();
+        assert!(hits > 20 && hits < 180, "random hit {hits}/200");
     }
 
     #[test]
     fn same_seed_same_schedule() {
         for s in 0..20 {
             assert_eq!(
-                oversell_run(Strategy::Pct, s),
-                oversell_run(Strategy::Pct, s)
+                oversell_run(Strategy::Random, s),
+                oversell_run(Strategy::Random, s)
             );
         }
     }
 
     #[test]
     fn serializes_released_steps() {
-        let mut sim = Sim::new(plan(Strategy::Random, 2, 1), &[1, 2]);
+        let mut sim = Sim::new(plan(Strategy::Random, 1), &[1, 2]);
         sim.arrive(1, "a");
         sim.arrive(2, "b");
         sim.core.pump(sim.now);
@@ -833,7 +748,7 @@ mod tests {
 
     #[test]
     fn stuck_step_stops_blocking_after_timeout() {
-        let mut sim = Sim::new(plan(Strategy::Random, 2, 1), &[1, 2]);
+        let mut sim = Sim::new(plan(Strategy::Random, 1), &[1, 2]);
         sim.arrive(1, "a");
         sim.arrive(2, "b");
         sim.core.pump(sim.now);
@@ -846,7 +761,7 @@ mod tests {
 
     #[test]
     fn off_strategy_never_holds() {
-        let mut sim = Sim::new(plan(Strategy::Off, 2, 1), &[1, 2]);
+        let mut sim = Sim::new(plan(Strategy::Off, 1), &[1, 2]);
         sim.arrive(1, "a");
         sim.arrive(2, "b");
         assert_eq!(sim.core.pending_len(), 0);
@@ -857,35 +772,24 @@ mod tests {
         let mut core = Core::new(Arc::new(AtomicI64::new(0)));
         core.open("pg", 1);
         let (tx, mut rx) = oneshot::channel();
-        core.step(1, "x".into(), false, 1, Instant::now(), tx);
+        core.step(1, "x".into(), Effects::default(), Instant::now(), tx);
         assert_eq!(rx.try_recv().unwrap(), Decision::FORWARD);
     }
 
     #[test]
-    fn write_classification() {
-        assert!(!is_write("select stock from items where id = $1"));
-        assert!(!is_write(""));
-        assert!(!is_write("BEGIN"));
-        assert!(is_write("select * from items where id = 1 for update"));
-        assert!(is_write("update items set stock = stock - 1"));
-        assert!(is_write("insert into orders values (1)"));
-        assert!(is_write("COMMIT"));
-        assert!(is_write(
-            "with x as (delete from t returning *) select * from x"
-        ));
-    }
-
-    #[test]
-    fn clean_commit_is_not_a_write() {
-        assert!(!publishes_writes("COMMIT", false));
-        assert!(publishes_writes("COMMIT", true));
-        assert!(!publishes_writes("ROLLBACK", true));
-        assert!(publishes_writes("insert into t values (1)", false));
+    fn clean_commit_does_not_count_as_a_write() {
+        // conn 1 read in its transaction; conn 2 wants to write. defer_writes must treat
+        // conn 1's COMMIT as a read and let it go first.
+        let mut sim = Sim::new(plan(Strategy::DeferWrites, 5), &[1, 2]);
+        sim.arrive(1, "commit");
+        sim.arrive(2, "update t set x = 1");
+        sim.tick(1);
+        assert_eq!(sim.order[0].1, "commit");
     }
 
     #[test]
     fn defer_writes_lets_reads_overtake() {
-        let mut sim = Sim::new(plan(Strategy::DeferWrites, 2, 3), &[1, 2]);
+        let mut sim = Sim::new(plan(Strategy::DeferWrites, 3), &[1, 2]);
         sim.arrive(1, "update t set x = 1");
         sim.arrive(2, "select x from t");
         sim.tick(1);
