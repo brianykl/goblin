@@ -4,6 +4,8 @@
 
 > Name: goblin. Note: the `goblin` crate on crates.io is already taken (a popular ELF/PE/Mach-O binary parser), so publish under a different crate name such as `goblin-chaos` while keeping the binary named `goblin`.
 
+> **Update 2026-12-13 (v0.1 as built).** The biggest change from this plan: **steering statement order became the core feature** instead of a stretch goal (§12, §13). The postgres proxy holds every statement during a run and releases them one at a time in an order chosen by a strategy (`defer_writes`, `random`, `pct`, `auto`); seeded faults ride on top. Proxy latency alone only widens race windows; ordering statements forces the interleaving. User docs: [`README.md`](../README.md), [`SETUP.md`](SETUP.md), [`SCENARIOS.md`](SCENARIOS.md). The crate layout stayed a single crate (§10).
+
 Written 2026-12-11. The design reference: what goblin is, how its pieces fit, and why. **Milestones and current status live in [`ROADMAP.md`](../ROADMAP.md); reading lives in [`READING.md`](READING.md).** When this doc and the roadmap disagree, the roadmap wins and this doc gets fixed.
 
 ---

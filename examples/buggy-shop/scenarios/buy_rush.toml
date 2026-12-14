@@ -1,0 +1,41 @@
+name = "buy_rush"
+description = "Eight buyers, some browsing first, rush the last unit under database latency and resets. Shrinks to the two-buyer race."
+
+[[setup]]
+sql = "insert into items (name, stock) values ('rush-' || {{seed}}, 1) returning id as item_id"
+
+[[actor]]
+name = "browser"
+count = 3
+
+[[actor.step]]
+http = { method = "GET", path = "/" }
+
+[[actor]]
+name = "buyer"
+count = 8
+
+[[actor.step]]
+http = { method = "GET", path = "/" }
+
+[[actor.step]]
+http = { method = "POST", path = "/buy", json = { item_id = "{{item_id|int}}", buyer = "buyer-{{i}}" } }
+retry = { on = ["5xx"], max = 1 }
+
+[schedule]
+start_jitter_ms = [0, 40]
+
+[faults]
+latency_ms = [0, 15]
+latency_probability = 0.3
+reset_probability = 0.01
+
+[[invariant]]
+name = "no_oversell"
+sql = """
+select i.id, i.stock, count(o.id) as orders
+from items i left join orders o on o.item_id = i.id
+where i.id = {{item_id|int}}
+group by i.id, i.stock
+having count(o.id) > 1 or i.stock < 0
+"""

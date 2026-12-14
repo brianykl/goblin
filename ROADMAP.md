@@ -8,15 +8,17 @@
 
 ## Current status
 
-- **Current milestone:** M0, setup and Rust warm-up
-- **Done:** project planned, repo created (2026-12-11)
-- **Next:** M1, pass-through TCP proxy
+- **v0.1 MVP built (2026-12-13).** Postgres-aware proxy with statement steering (`defer_writes`, `random`, `pct`, `auto`), seeded faults (latency, reset, lost commit ack), HTTP/exec workloads, SQL and response invariants, multi-seed runs, replay with reproduction rates, shrinking, `goblin up` daemon, `doctor`, `init`, MCP server, `examples/buggy-shop`.
+- **Measured:** buggy-shop oversell found in 65/100 seeds with `auto` vs 19/100 without steering; the fixed endpoint passes 100/100; an 8-buyer faulted failure shrinks to 2 buyers in 53 runs.
+- **Next:** try it on more real stacks; container faults (M9); HTTP-aware faults for third-party mocks; Elle-style history checks; publish to crates.io.
 
 ---
 
 ## Milestones
 
 Each milestone ends with a checkpoint: a demo or test that must pass before moving on. Estimates assume evenings and weekends.
+
+Status as of v0.1: M1–M8 done (M8 as statement-level steering plus the lost-commit fault), M10 mostly done (no crates.io release or demo GIF yet), M9 not started, M11 (PCT) shipped early because it turned out to be the core of the tool.
 
 | # | Milestone | Rust you'll learn | Distributed-systems idea | Checkpoint | Est. |
 |---|---|---|---|---|---|
@@ -48,10 +50,14 @@ Record settled decisions with a date and a one-line reason.
 | 2026-12-11 | Use serde/tokio/reqwest freely ("boring tech inside") | Novelty belongs in scheduling, checking, shrinking, not plumbing |
 | 2026-12-11 | Single crate until a module earns a split | Avoid premature workspace structure |
 | 2026-12-11 | App-specific scenarios stay out of the repo | Keep the tool generic |
+| 2026-12-13 | Steering statement order is the core feature, not a stretch goal | Proxy faults alone only widen race windows; holding and ordering statements forces the interleaving |
+| 2026-12-13 | Published crate `goblin-chaos`, binary `goblin` | `goblin` is taken on crates.io |
+| 2026-12-13 | License MIT OR Apache-2.0 | Rust norm |
+| 2026-12-13 | Scenario format is pure TOML plus `exec` steps/hooks as the escape hatch | Agent-writable; shell covers the odd setup |
+| 2026-12-13 | Default strategy `auto` (half `defer_writes`, quarter `random`, quarter `pct`) | Measured on buggy-shop: defer_writes 60/60, random 22/60, pct 9/60 |
+| 2026-12-13 | `goblin up` daemon; other commands forward to it when the ports are taken | The app must stay connected to the proxy between runs |
+| 2026-12-13 | Single crate kept | No module has earned a split yet |
 
 ### Open
 
-- Published crate name (`goblin-chaos`? `goblin-cli`?)
-- License: MIT OR Apache-2.0 (Rust norm) vs AGPL
-- Scenario format: pure TOML, or TOML plus a scripting escape hatch?
 - How much of Elle's anomaly model to adopt, and can reads/writes be inferred from Postgres traffic (M8)?

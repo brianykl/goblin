@@ -1,0 +1,30 @@
+name = "buy_race_safe"
+description = "Two buyers race for the last unit of an item using the fixed endpoint."
+
+[[setup]]
+sql = "insert into items (name, stock) values ('race-' || {{seed}}, 1) returning id as item_id"
+
+[[actor]]
+name = "buyer"
+count = 2
+
+[[actor.step]]
+http = { method = "POST", path = "/buy_safe", json = { item_id = "{{item_id|int}}", buyer = "buyer-{{i}}" } }
+
+[schedule]
+start_jitter_ms = [0, 30]   # buyers arrive up to 30 ms apart, like real traffic
+
+[[invariant]]
+name = "no_oversell"
+description = "An item with stock 1 is sold at most once and stock never goes negative."
+sql = """
+select i.id, i.stock, count(o.id) as orders
+from items i left join orders o on o.item_id = i.id
+where i.id = {{item_id|int}}
+group by i.id, i.stock
+having count(o.id) > 1 or i.stock < 0
+"""
+
+[[invariant]]
+name = "one_winner"
+responses = { actor = "buyer", status = "2xx", max = 1 }

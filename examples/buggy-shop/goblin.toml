@@ -1,0 +1,16 @@
+# goblin config for buggy-shop.
+#
+# Postgres runs in Docker on 127.0.0.1:54329 (compose.yml). The app connects to goblin
+# on 127.0.0.1:15432, and goblin forwards to Postgres.
+
+[app]
+base_url = "http://127.0.0.1:${SHOP_PORT:-8077}"
+
+[db]
+url = "postgres://shop:shop@127.0.0.1:54329/shop"
+
+[[proxy]]
+name = "postgres"
+kind = "postgres"
+listen = "127.0.0.1:15432"
+upstream = "127.0.0.1:54329"

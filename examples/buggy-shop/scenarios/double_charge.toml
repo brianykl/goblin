@@ -1,0 +1,23 @@
+name = "double_charge"
+description = "A payment's COMMIT lands but its acknowledgement is lost; the client retries."
+
+[[actor]]
+name = "payer"
+count = 1
+
+[[actor.step]]
+http = { method = "POST", path = "/pay", json = { order_key = "order-{{run}}-{{i}}", amount = 100 } }
+retry = { on = ["5xx", "timeout"], max = 2 }
+
+[faults]
+lost_commit_probability = 0.5
+
+[[invariant]]
+name = "one_payment_per_order"
+sql = """
+select order_key, count(*) as payments
+from payments
+where order_key like 'order-' || {{run}} || '-%'
+group by order_key
+having count(*) > 1
+"""

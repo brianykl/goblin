@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: goblin
+          POSTGRES_PASSWORD: goblin
+          POSTGRES_DB: goblin
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U goblin"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      GOBLIN_TEST_PG_URL: postgres://goblin:goblin@127.0.0.1:5432/goblin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test

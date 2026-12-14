@@ -1,0 +1,33 @@
+[package]
+name = "goblin-chaos"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Finds race conditions in application stacks by steering database statement interleavings, then shrinks failures into small reproductions for agents."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/brianykl/goblin"
+readme = "README.md"
+keywords = ["testing", "concurrency", "postgres", "chaos", "race-condition"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[[bin]]
+name = "goblin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+rand_chacha = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+toml = "0.8"
+
+[dev-dependencies]
+
+[profile.release]
+strip = true
