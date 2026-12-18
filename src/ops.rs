@@ -243,6 +243,10 @@ pub struct ShrinkReport {
     pub next: String,
 }
 
+fn http_rule(r: &crate::config::HttpFault) -> String {
+    format!("http {} {} p={}", r.matches, r.action.name(), r.probability)
+}
+
 /// One-line description of a plan's size.
 pub fn describe(s: &Scenario) -> String {
     let actors: Vec<String> = s
@@ -268,6 +272,9 @@ pub fn describe(s: &Scenario) -> String {
     }
     if f.lost_commit_probability > 0.0 {
         parts.push(format!("lost-commit p={}", f.lost_commit_probability));
+    }
+    for r in &f.http {
+        parts.push(http_rule(r));
     }
     if s.schedule.start_jitter_ms[1] > 0 {
         parts.push(format!(
@@ -342,6 +349,11 @@ fn candidates(s: &Scenario) -> Vec<(String, Scenario)> {
         let mut c = s.clone();
         c.faults.lost_commit_probability = 0.0;
         out.push(("removed lost-commit fault".into(), c));
+    }
+    for (i, r) in f.http.iter().enumerate() {
+        let mut c = s.clone();
+        c.faults.http.remove(i);
+        out.push((format!("removed {}", http_rule(r)), c));
     }
     if f.latency_ms[1] > 0 {
         let mut c = s.clone();

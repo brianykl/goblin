@@ -62,7 +62,10 @@ pub struct DbCfg {
 pub enum ProxyKind {
     /// Understands the Postgres protocol: can steer statement interleavings and fault commits.
     Postgres,
-    /// Any TCP protocol (Redis, HTTP mocks, queues): latency and resets only.
+    /// HTTP/1.1 (internal services, third-party API mocks): per-route faults such as
+    /// errors, timeouts, slow or lost responses and duplicate delivery.
+    Http,
+    /// Any other TCP protocol (Redis, queues): latency and resets only.
     Tcp,
 }
 
@@ -466,6 +469,95 @@ pub struct Faults {
     /// Proxy names to fault. Default: all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    /// Per-route rules for `http` proxies, tried in order; the first that fires wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http: Vec<HttpFault>,
+}
+
+/// One fault rule for requests through an `http` proxy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpFault {
+    /// Which requests: `"POST /charge"`, `"/charges/*"` (any method, path prefix) or `"*"`.
+    #[serde(rename = "match", default = "match_all")]
+    pub matches: String,
+    pub action: HttpAction,
+    /// Chance the rule fires for a matching request.
+    #[serde(default = "always")]
+    pub probability: f64,
+    /// `error`: the status to answer with.
+    #[serde(default = "default_error_status")]
+    pub status: u16,
+    /// `delay`: how long to hold the response back.
+    #[serde(default, skip_serializing_if = "is_zero_range")]
+    pub latency_ms: [u64; 2],
+    /// `timeout`: how long to hang before closing the connection.
+    #[serde(default = "default_hang")]
+    pub hang_ms: u64,
+    /// Proxy names the rule applies to. Default: every http proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpAction {
+    /// Answer with `status` without forwarding.
+    Error,
+    /// Hang without forwarding, then close the connection.
+    Timeout,
+    /// Forward, then hold the response for `latency_ms`. The request has already done its
+    /// work by the time a client gives up waiting.
+    Delay,
+    /// Forward, then close the connection instead of replying: the service did the work but
+    /// the caller never hears back (the HTTP form of a lost commit acknowledgement).
+    DropResponse,
+    /// Deliver the request twice (at-least-once delivery); the caller sees one response.
+    Duplicate,
+}
+
+impl HttpAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            HttpAction::Error => "error",
+            HttpAction::Timeout => "timeout",
+            HttpAction::Delay => "delay",
+            HttpAction::DropResponse => "drop_response",
+            HttpAction::Duplicate => "duplicate",
+        }
+    }
+}
+
+impl HttpFault {
+    /// Does this rule cover `method path`? A query string is ignored.
+    pub fn covers(&self, method: &str, path: &str) -> bool {
+        let pat = self.matches.trim();
+        let (m, p) = match pat.split_once(char::is_whitespace) {
+            Some((m, p)) => (Some(m), p.trim()),
+            None => (None, pat),
+        };
+        if m.is_some_and(|m| !m.eq_ignore_ascii_case(method)) {
+            return false;
+        }
+        let path = path.split('?').next().unwrap_or(path);
+        match p.strip_suffix('*') {
+            Some(prefix) => path.starts_with(prefix),
+            None => path == p,
+        }
+    }
+}
+
+fn match_all() -> String {
+    "*".into()
+}
+fn always() -> f64 {
+    1.0
+}
+fn default_error_status() -> u16 {
+    503
+}
+fn default_hang() -> u64 {
+    30_000
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -616,6 +708,36 @@ impl Scenario {
         ] {
             if !(0.0..=1.0).contains(&p) {
                 bail!("fault probabilities must be between 0 and 1");
+            }
+        }
+        let http_proxies: Vec<&str> = ctx
+            .project
+            .proxies
+            .iter()
+            .filter(|p| p.kind == ProxyKind::Http)
+            .map(|p| p.name.as_str())
+            .collect();
+        for (i, r) in self.faults.http.iter().enumerate() {
+            let what = format!("faults.http[{i}] ({:?})", r.matches);
+            if http_proxies.is_empty() {
+                bail!("{what}: goblin.toml has no `kind = \"http\"` proxy to apply it to");
+            }
+            if !(0.0..=1.0).contains(&r.probability) {
+                bail!("{what}: probability must be between 0 and 1");
+            }
+            if !(100..=599).contains(&r.status) {
+                bail!("{what}: status must be an HTTP status code");
+            }
+            if r.latency_ms[0] > r.latency_ms[1] {
+                bail!("{what}: latency_ms must be [low, high]");
+            }
+            if r.action == HttpAction::Delay && r.latency_ms[1] == 0 {
+                bail!("{what}: action \"delay\" needs latency_ms = [low, high]");
+            }
+            for t in r.targets.iter().flatten() {
+                if !http_proxies.contains(&t.as_str()) {
+                    bail!("{what}: {t:?} is not an http proxy (http proxies: {http_proxies:?})");
+                }
             }
         }
         let known: Vec<&str> = ctx
@@ -814,6 +936,24 @@ responses = { actor = "buyer", status = "2xx", max = 1 }
         let back = toml::to_string(&s).unwrap();
         let again = Scenario::parse(&back, &ctx_with_db()).unwrap();
         assert_eq!(again.actors[0].count, 3);
+    }
+
+    #[test]
+    fn http_rule_matching() {
+        let rule = |m: &str| HttpFault {
+            matches: m.into(),
+            action: HttpAction::Error,
+            probability: 1.0,
+            status: 503,
+            latency_ms: [0, 0],
+            hang_ms: 0,
+            targets: None,
+        };
+        assert!(rule("POST /charge").covers("post", "/charge?x=1"));
+        assert!(!rule("POST /charge").covers("GET", "/charge"));
+        assert!(!rule("POST /charge").covers("POST", "/charges"));
+        assert!(rule("/charges/*").covers("DELETE", "/charges/42"));
+        assert!(rule("*").covers("GET", "/anything"));
     }
 
     #[test]

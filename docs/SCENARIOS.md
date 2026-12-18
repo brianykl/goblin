@@ -95,12 +95,39 @@ targets = ["postgres"]   # proxies to steer; default: all postgres proxies
 
 ```toml
 [faults]
-latency_ms = [0, 50]            # seeded delay before forwarding a statement (or tcp chunk)
+latency_ms = [0, 50]            # seeded delay before forwarding a statement, request or tcp chunk
 latency_probability = 0.3       # default 1.0 when latency_ms is set
 reset_probability = 0.01        # reset the connection (TCP RST) instead of forwarding
 lost_commit_probability = 0.2   # postgres: COMMIT (or autocommit write) lands, the app never hears back
 targets = ["postgres", "redis"] # default: all proxies
 ```
+
+### `[[faults.http]]`
+
+Rules for `kind = "http"` proxies, tried in order for each request; the first that fires wins.
+
+```toml
+[[faults.http]]
+match = "POST /charge"          # "METHOD /path", "/path/*" (any method, prefix) or "*"
+action = "drop_response"
+probability = 0.5               # default 1
+targets = ["payments"]          # default: every http proxy
+
+[[faults.http]]
+match = "POST /charge"
+action = "delay"
+latency_ms = [1200, 1500]       # longer than the app's client timeout
+```
+
+| `action` | Reaches the service? | What the app sees |
+|---|---|---|
+| `error` (`status`, default 503) | no | that status |
+| `timeout` (`hang_ms`, default 30000) | no | no answer, then a closed connection |
+| `delay` (`latency_ms`) | yes | the real response, late: past its timeout, the work is done but the app gave up |
+| `drop_response` | yes | a closed connection instead of the response |
+| `duplicate` | yes, twice | one response (at-least-once delivery) |
+
+`delay`, `drop_response` and `duplicate` are the ones that find bugs: the remote side did the work, and the app has to cope without knowing it. Retries without an idempotency key turn them into double charges, double emails, double shipments.
 
 Fault decisions come from their own seeded stream, so adding a fault doesn't change the steering decisions. Each decision draws the same amount of randomness, but which statement receives the n-th decision still depends on arrival order, so fault placement reproduces only as well as the interleaving does.
 

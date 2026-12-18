@@ -1,0 +1,33 @@
+name = "checkout_retry_safe"
+description = "The payment provider charges the card but its response is lost or slow; the shop retries with an idempotency key."
+
+[[actor]]
+name = "buyer"
+count = 1
+
+[[actor.step]]
+http = { method = "POST", path = "/checkout_safe", json = { order_key = "order-{{run}}", amount = 100 } }
+
+# Each call to the provider: half the time the charge happens but the reply never
+# arrives; sometimes the reply comes too late for the shop's 1 s timeout.
+[[faults.http]]
+match = "POST /charge"
+action = "drop_response"
+probability = 0.5
+
+[[faults.http]]
+match = "POST /charge"
+action = "delay"
+latency_ms = [1200, 1500]
+probability = 0.3
+
+[[invariant]]
+name = "charged_once"
+description = "One order, at most one charge at the provider."
+sql = """
+select order_key, count(*) as charges
+from provider_charges
+where order_key = 'order-' || {{run}}
+group by order_key
+having count(*) > 1
+"""

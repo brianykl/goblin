@@ -17,3 +17,12 @@ create table if not exists payments (
     amount     integer not null,
     created    timestamptz not null default now()
 );
+
+-- Written by provider.py, the fake payment provider.
+create table if not exists provider_charges (
+    id         bigserial primary key,
+    order_key  text not null,
+    idem_key   text unique,            -- set when the caller sends an Idempotency-Key
+    amount     integer not null,
+    created    timestamptz not null default now()
+);

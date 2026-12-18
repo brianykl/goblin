@@ -23,7 +23,7 @@
 //! The scheduling logic lives in [`Core`], which is synchronous and takes `now` explicitly
 //! so it can be tested without real time. [`Scheduler`] wraps it in a tokio task.
 
-use crate::config::{Faults, Steer, Strategy};
+use crate::config::{Faults, HttpAction, Steer, Strategy};
 use crate::history::{Event, History};
 use crate::sql::Effects;
 use rand::{Rng, SeedableRng};
@@ -78,6 +78,38 @@ impl Decision {
     }
 }
 
+/// What an `http` proxy should do with one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpDecision {
+    Forward,
+    /// Close the connection without forwarding.
+    Reset,
+    /// Answer with this status without forwarding.
+    Error(u16),
+    /// Hang this long without forwarding, then close.
+    Timeout(u64),
+    /// Forward, then hold the response this long.
+    Delay(u64),
+    /// Forward, then close instead of replying.
+    DropResponse,
+    /// Forward twice; reply with the first response.
+    Duplicate,
+}
+
+impl HttpDecision {
+    fn describe(&self) -> Option<String> {
+        Some(match self {
+            HttpDecision::Forward => return None,
+            HttpDecision::Reset => "reset".into(),
+            HttpDecision::Error(s) => format!("error {s}"),
+            HttpDecision::Timeout(ms) => format!("timeout (hang {ms}ms)"),
+            HttpDecision::Delay(ms) => format!("response delayed {ms}ms"),
+            HttpDecision::DropResponse => "response dropped".into(),
+            HttpDecision::Duplicate => "delivered twice".into(),
+        })
+    }
+}
+
 /// Everything the scheduler needs to know about one run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunPlan {
@@ -96,6 +128,8 @@ pub struct RunStats {
     pub conns: HashMap<String, u64>,
     pub steps: u64,
     pub steered_steps: u64,
+    /// Requests through http proxies.
+    pub http_requests: u64,
     /// Decisions where more than one connection was waiting: real interleaving choices.
     pub contended: u64,
     pub max_held_ms: u64,
@@ -282,6 +316,76 @@ impl Core {
             });
         }
         d
+    }
+
+    /// Fault decision for one request through an http proxy (never steered). The first
+    /// `[[faults.http]]` rule that fires decides the action; `[faults]` latency is added
+    /// before forwarding and its resets apply when no rule fired.
+    pub fn http(
+        &mut self,
+        target: &str,
+        conn: ConnId,
+        method: &str,
+        path: &str,
+        now: Instant,
+    ) -> (u64, HttpDecision) {
+        let Some(run) = self.run.as_mut() else {
+            return (0, HttpDecision::Forward);
+        };
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.last_activity = Some(now);
+        }
+        *run.stats.conns.entry(target.to_string()).or_default() += u64::from(run.seen.insert(conn));
+        run.stats.http_requests += 1;
+        let mut d = HttpDecision::Forward;
+        let mut latency = 0;
+        if run.fault_targets.contains(target) {
+            // Every rule draws the same amount of randomness, fired or not, so one
+            // decision never shifts the next.
+            for rule in &run.plan.faults.http {
+                let (coin, lat): (f64, u64) = (
+                    run.fault_rng.r#gen(),
+                    run.fault_rng
+                        .gen_range(rule.latency_ms[0]..=rule.latency_ms[1]),
+                );
+                let applies = rule
+                    .targets
+                    .as_ref()
+                    .is_none_or(|t| t.iter().any(|x| x == target))
+                    && rule.covers(method, path);
+                if d == HttpDecision::Forward && applies && coin < rule.probability {
+                    d = match rule.action {
+                        HttpAction::Error => HttpDecision::Error(rule.status),
+                        HttpAction::Timeout => HttpDecision::Timeout(rule.hang_ms),
+                        HttpAction::Delay => HttpDecision::Delay(lat),
+                        HttpAction::DropResponse => HttpDecision::DropResponse,
+                        HttpAction::Duplicate => HttpDecision::Duplicate,
+                    };
+                }
+            }
+            let generic = decide_fault(&run.plan.faults, &mut run.fault_rng, false);
+            latency = generic.delay_ms;
+            if d == HttpDecision::Forward && generic.action == Action::Reset {
+                d = HttpDecision::Reset;
+            }
+        }
+        if d != HttpDecision::Forward || latency > 0 {
+            run.stats.faults += 1;
+        }
+        let fault = match (latency, d.describe()) {
+            (0, f) => f,
+            (ms, None) => Some(format!("latency {ms}ms")),
+            (ms, Some(f)) => Some(format!("latency {ms}ms + {f}")),
+        };
+        run.seq += 1;
+        run.history.push(Event::Http {
+            target: target.to_string(),
+            conn,
+            seq: run.seq,
+            request: format!("{method} {path}"),
+            fault,
+        });
+        (latency, d)
     }
 
     /// A step arrived. Either answer it immediately or queue it.
@@ -530,6 +634,13 @@ pub enum Msg {
         conn: ConnId,
         reply: oneshot::Sender<Decision>,
     },
+    Http {
+        target: String,
+        conn: ConnId,
+        method: String,
+        path: String,
+        reply: oneshot::Sender<(u64, HttpDecision)>,
+    },
 }
 
 /// Handle to the scheduler task. Cheap to clone.
@@ -577,6 +688,15 @@ impl Scheduler {
                     } => {
                         let _ = reply.send(core.chunk(&target, conn));
                     }
+                    Msg::Http {
+                        target,
+                        conn,
+                        method,
+                        path,
+                        reply,
+                    } => {
+                        let _ = reply.send(core.http(&target, conn, &method, &path, now));
+                    }
                 }
                 deadline = core.pump(Instant::now());
             }
@@ -607,6 +727,25 @@ impl Scheduler {
             reply,
         });
         rx.await.unwrap_or(Decision::FORWARD)
+    }
+
+    /// Returns (latency before forwarding in ms, what to do).
+    pub async fn http(
+        &self,
+        target: &str,
+        conn: ConnId,
+        method: &str,
+        path: &str,
+    ) -> (u64, HttpDecision) {
+        let (reply, rx) = oneshot::channel();
+        self.send(Msg::Http {
+            target: target.to_string(),
+            conn,
+            method: method.to_string(),
+            path: path.to_string(),
+            reply,
+        });
+        rx.await.unwrap_or((0, HttpDecision::Forward))
     }
 
     pub fn begin(&self, plan: RunPlan, history: History) {

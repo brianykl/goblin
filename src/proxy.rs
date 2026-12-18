@@ -2,6 +2,8 @@
 //!
 //! - `postgres` proxies understand message boundaries, so every statement becomes a step the
 //!   scheduler can hold, reorder or fault.
+//! - `http` proxies understand HTTP/1.1 requests, so faults can target routes: errors,
+//!   timeouts, slow or dropped responses, duplicate delivery.
 //! - `tcp` proxies forward bytes and can only add latency or reset connections.
 //!
 //! goblin always speaks plaintext: it refuses SSL/GSS encryption requests from the app (the
@@ -9,10 +11,11 @@
 
 use crate::config::{ProxyCfg, ProxyKind};
 use crate::pgwire::{self, Frame};
-use crate::sched::{Action, ConnId, Msg, Scheduler};
+use crate::sched::{Action, ConnId, HttpDecision, Msg, Scheduler};
 use crate::sql::{self, Effects};
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -98,6 +101,7 @@ async fn accept_loop(
             let res = match p.kind {
                 ProxyKind::Postgres => pg_conn(client, &p, conn, &sched).await,
                 ProxyKind::Tcp => tcp_conn(client, &p, conn, &sched).await,
+                ProxyKind::Http => http_conn(client, &p, conn, &sched).await,
             };
             sched.send(Msg::Close { conn });
             stats.open_conns.fetch_sub(1, Ordering::Relaxed);
@@ -368,6 +372,160 @@ enum Completion {
 }
 
 // ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+/// A concrete error type keeps hyper's service bounds simple (a boxed `dyn Error` trips
+/// higher-ranked lifetime inference inside `tokio::spawn`).
+type HttpError = std::io::Error;
+
+/// Headers that describe one hop, not the message; never forwarded.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+];
+
+fn upstream_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("http client")
+    })
+}
+
+/// One buffered request, ready to send upstream (possibly twice).
+struct Outbound {
+    method: reqwest::Method,
+    url: String,
+    headers: reqwest::header::HeaderMap,
+    body: Bytes,
+}
+
+impl Outbound {
+    /// Send upstream; an unreachable upstream becomes a 502, as a real gateway would answer.
+    async fn forward(&self) -> hyper::Response<Full<Bytes>> {
+        match self.send().await {
+            Ok(r) => r,
+            Err(e) => plain(502, format!("goblin: upstream {} failed: {e}", self.url)),
+        }
+    }
+
+    async fn send(&self) -> Result<hyper::Response<Full<Bytes>>, reqwest::Error> {
+        let resp = upstream_client()
+            .request(self.method.clone(), &self.url)
+            .headers(self.headers.clone())
+            .body(self.body.clone())
+            .send()
+            .await?;
+        let mut out = hyper::Response::builder().status(resp.status().as_u16());
+        for (k, v) in resp.headers() {
+            if !HOP_BY_HOP.contains(&k.as_str()) {
+                out = out.header(k.as_str(), v.as_bytes());
+            }
+        }
+        let body = resp.bytes().await?;
+        Ok(out.body(Full::new(body)).expect("valid response"))
+    }
+}
+
+fn fault(msg: &str) -> HttpError {
+    std::io::Error::other(msg.to_string())
+}
+
+fn plain(status: u16, text: String) -> hyper::Response<Full<Bytes>> {
+    hyper::Response::builder()
+        .status(status)
+        .header("content-type", "text/plain")
+        .body(Full::new(Bytes::from(text)))
+        .expect("valid response")
+}
+
+async fn http_conn(client: TcpStream, p: &ProxyCfg, conn: ConnId, sched: &Scheduler) -> Result<()> {
+    sched.send(Msg::Open {
+        target: p.name.clone(),
+        conn,
+    });
+    let (target, upstream, sched) = (p.name.clone(), p.upstream.clone(), sched.clone());
+    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let (target, upstream, sched) = (target.clone(), upstream.clone(), sched.clone());
+        async move { http_request(req, &target, &upstream, conn, &sched).await }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(client), svc)
+        .await
+        .map_err(|e| anyhow::anyhow!("http: {e}"))
+}
+
+/// Handle one request: ask the scheduler what to do, then do it. Returning an error makes
+/// hyper close the connection without a response.
+async fn http_request(
+    req: hyper::Request<hyper::body::Incoming>,
+    target: &str,
+    upstream: &str,
+    conn: ConnId,
+    sched: &Scheduler,
+) -> Result<hyper::Response<Full<Bytes>>, HttpError> {
+    let (parts, body) = req.into_parts();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |pq| pq.as_str())
+        .to_string();
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (k, v) in &parts.headers {
+        if !HOP_BY_HOP.contains(&k.as_str()) {
+            headers.append(k.clone(), v.clone());
+        }
+    }
+    let out = Outbound {
+        method: parts.method.clone(),
+        url: format!("http://{upstream}{path}"),
+        headers,
+        body: body
+            .collect()
+            .await
+            .map_err(|e| fault(&format!("reading request: {e}")))?
+            .to_bytes(),
+    };
+    let (latency, decision) = sched.http(target, conn, parts.method.as_str(), &path).await;
+    if latency > 0 {
+        tokio::time::sleep(Duration::from_millis(latency)).await;
+    }
+    Ok(match decision {
+        HttpDecision::Forward => out.forward().await,
+        HttpDecision::Reset => return Err(fault("reset by fault")),
+        HttpDecision::Error(status) => plain(status, format!("goblin: injected {status}")),
+        HttpDecision::Timeout(ms) => {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            return Err(fault("timeout fault"));
+        }
+        HttpDecision::Delay(ms) => {
+            let resp = out.forward().await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            resp
+        }
+        HttpDecision::DropResponse => {
+            out.forward().await;
+            return Err(fault("response dropped by fault"));
+        }
+        HttpDecision::Duplicate => {
+            let first = out.forward().await;
+            out.forward().await;
+            first
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Generic TCP
 // ---------------------------------------------------------------------------
 
@@ -580,6 +738,132 @@ mod pg_tests {
         assert_eq!(
             c.query_one("select 1", &[]).await.unwrap().get::<_, i32>(0),
             1
+        );
+    }
+}
+
+/// The http proxy against a real in-process upstream that counts the requests it serves.
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use crate::config::{Faults, HttpAction, HttpFault};
+    use crate::history::History;
+    use crate::sched::RunPlan;
+    use std::sync::atomic::AtomicUsize;
+
+    fn free_addr() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    }
+
+    /// An upstream that answers `served N` and counts requests.
+    async fn upstream() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |_req| {
+                        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                        async move { Ok::<_, HttpError>(plain(200, format!("served {n}"))) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, served)
+    }
+
+    async fn setup(action: Option<HttpAction>) -> (Engine, String, Arc<AtomicUsize>) {
+        let (up, served) = upstream().await;
+        let listen = free_addr();
+        let cfg = ProxyCfg {
+            name: "api".into(),
+            kind: ProxyKind::Http,
+            listen: listen.clone(),
+            upstream: up,
+        };
+        let engine = Engine::start(&[cfg]).await.unwrap();
+        if let Some(action) = action {
+            let faults = Faults {
+                http: vec![HttpFault {
+                    matches: "POST /charge".into(),
+                    action,
+                    probability: 1.0,
+                    status: 503,
+                    latency_ms: [0, 0],
+                    hang_ms: 50,
+                    targets: None,
+                }],
+                ..Default::default()
+            };
+            engine.sched.begin(
+                RunPlan {
+                    seed: 1,
+                    steer: Default::default(),
+                    faults,
+                    steer_targets: vec![],
+                    fault_targets: vec!["api".into()],
+                },
+                History::new(),
+            );
+        }
+        (engine, format!("http://{listen}"), served)
+    }
+
+    async fn post(base: &str, path: &str) -> Result<(u16, String), reqwest::Error> {
+        let r = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .body("{}")
+            .send()
+            .await?;
+        Ok((r.status().as_u16(), r.text().await?))
+    }
+
+    #[tokio::test]
+    async fn passes_through_without_a_run() {
+        let (_e, base, served) = setup(None).await;
+        assert_eq!(
+            post(&base, "/charge").await.unwrap(),
+            (200, "served 1".into())
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dropped_response_still_reaches_the_service() {
+        let (_e, base, served) = setup(Some(HttpAction::DropResponse)).await;
+        assert!(post(&base, "/charge").await.is_err());
+        assert_eq!(served.load(Ordering::SeqCst), 1, "the work happened");
+        // Other routes are untouched.
+        assert_eq!(post(&base, "/other").await.unwrap().0, 200);
+    }
+
+    #[tokio::test]
+    async fn duplicate_delivers_twice_and_answers_once() {
+        let (_e, base, served) = setup(Some(HttpAction::Duplicate)).await;
+        assert_eq!(
+            post(&base, "/charge").await.unwrap(),
+            (200, "served 1".into())
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn error_and_timeout_never_reach_the_service() {
+        let (_e, base, served) = setup(Some(HttpAction::Error)).await;
+        assert_eq!(post(&base, "/charge").await.unwrap().0, 503);
+        let (_e2, base2, served2) = setup(Some(HttpAction::Timeout)).await;
+        assert!(post(&base2, "/charge").await.is_err());
+        assert_eq!(
+            served.load(Ordering::SeqCst) + served2.load(Ordering::SeqCst),
+            0
         );
     }
 }

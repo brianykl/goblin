@@ -17,7 +17,7 @@ Workflow: list_scenarios → (write_scenario if needed) → run_scenario with ru
 run_scenario again with many runs to confirm. The app's database connection must point at goblin's postgres proxy (see doctor). \
 Scenario TOML: name; [[setup]] sql=... (columns of the first row become {{vars}}); [[actor]] name, count, [[actor.step]] http={method,path,json} \
 (\"{{var|int}}\" for typed JSON); [[invariant]] name + sql (rows returned = violation) or responses={actor,status=\"2xx\",max=1}; \
-optional [steer] strategy=auto|defer_writes|random|off (default auto); [faults] latency_ms=[lo,hi], reset_probability, lost_commit_probability. \
+optional [steer] strategy=auto|defer_writes|random|off (default auto); [faults] latency_ms=[lo,hi], reset_probability, lost_commit_probability; [[faults.http]] match=\"POST /charge\", action=error|timeout|delay|drop_response|duplicate, probability (for kind=\"http\" proxies). \
 Use {{run}} (unique per run) for names and keys created in setup; replays re-use the seed.";
 
 fn tools() -> Value {

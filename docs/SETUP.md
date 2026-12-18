@@ -64,7 +64,11 @@ Put goblin **in front of** pgbouncer (app → goblin → pgbouncer → Postgres)
 
 ## Several databases or other dependencies
 
-Add one `[[proxy]]` per dependency. Only `kind = "postgres"` proxies are steered; `kind = "tcp"` proxies get latency and reset faults.
+Add one `[[proxy]]` per dependency:
+
+- `kind = "postgres"`: statements are steered; latency, reset and lost-commit faults.
+- `kind = "http"`: plain HTTP/1.1 services the app calls (internal services, a local mock of a third-party API). Per-route faults with `[[faults.http]]` (see [`SCENARIOS.md`](SCENARIOS.md)). Point the app's base URL for that service at the proxy. goblin cannot sit inside HTTPS to a real third party; use a local stub or sandbox endpoint over plain HTTP.
+- `kind = "tcp"`: anything else (Redis, queues); latency and reset faults only.
 
 ```toml
 [[proxy]]
@@ -78,6 +82,12 @@ name = "ledger-db"
 kind = "postgres"
 listen = "127.0.0.1:15433"
 upstream = "127.0.0.1:5433"
+
+[[proxy]]
+name = "payments"
+kind = "http"
+listen = "127.0.0.1:15480"
+upstream = "127.0.0.1:8078"     # the provider stub; the app's PAYMENTS_URL → http://127.0.0.1:15480
 
 [[proxy]]
 name = "redis"

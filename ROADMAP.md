@@ -10,8 +10,15 @@
 
 - **v0.1 MVP built (2026-12-13).** Postgres-aware proxy with statement steering (`defer_writes`, `random`, `auto`), seeded faults (latency, reset, lost commit ack), HTTP/exec workloads, SQL and response invariants, multi-seed runs, replay with reproduction rates, shrinking, `goblin up` daemon, `doctor`, `init`, MCP server, `examples/buggy-shop`.
 - **Review pass (2026-12-14).** One SQL classifier for the whole tool (whole statements, every statement of a batch); Flush-terminated steps serialized; one process owns the proxies and serves the others (progress, cancellation, project check); PCT removed; `{{uuid}}`/`{{token}}` fresh on replay; real TCP resets; lost acks for autocommit writes.
+- **HTTP proxy (2026-12-18).** `kind = "http"` with per-route faults (`error`, `timeout`, `delay`, `drop_response`, `duplicate`). buggy-shop's `checkout_retry` (provider reply lost or late, shop retries without an idempotency key) fails 21/30; the idempotent version passes 30/30.
 - **Measured (seeds 1000–1099):** buggy-shop oversell found 100/100 with `defer_writes`, 80/100 with `auto`, 39/100 `random`, 9/100 without steering; the fixed endpoint passes 100/100; an 8-buyer faulted failure shrinks to 2 buyers in ~30 runs. On a real Python/Postgres app, a double-submit race was found 30/30 with `defer_writes` vs ~1 in 4 unsteered.
-- **Next:** try it on more real stacks; container faults (M9); HTTP-aware faults for third-party mocks; Elle-style history checks; publish to crates.io.
+- **Next, in order:**
+  1. **Steer only the workload's traffic.** Tag the scenario's requests (a header the app copies into `application_name`, or per-request connection checkout) so background workers, health checks and other developers' traffic pass through untouched.
+  2. **Crash and restart faults (M9).** Kill, pause or restart a container or process mid-run: the "commit landed, publish never happened" and stranded-workflow bugs. Invariants run after the service comes back.
+  3. **Background jobs as first-class workload.** Actors that enqueue a job and wait for it to finish, and invariants that wait for queues to drain.
+  4. **Redis-aware proxy.** Per-command faults and ordering for RESP (locks, counters, idempotency keys kept in Redis).
+  5. **History checking (Elle-style).** Infer which transactions read and wrote what from the Postgres traffic and detect isolation anomalies (lost update, write skew) without hand-written invariants.
+  6. **Release.** crates.io, prebuilt binaries, a GitHub Action, a demo recording.
 
 ---
 
@@ -59,6 +66,7 @@ Record settled decisions with a date and a one-line reason.
 | 2026-12-13 | `goblin up` daemon; other commands forward to it when the ports are taken | The app must stay connected to the proxy between runs |
 | 2026-12-14 | Remove PCT; `auto` = `defer_writes` 3/4, `random` 1/4 | PCT was last in every measurement, and its probability bound does not hold here: priorities attach to pooled connections (not requests), and a lone statement is released by timeout regardless of priority. Less code, no false guarantee |
 | 2026-12-14 | Whoever binds the proxies (up, run or mcp) also serves the control port; hosts refuse other projects | Removes the three-owners problem: one process owns global scheduler state, every other command is a client |
+| 2026-12-18 | HTTP proxy built on hyper (server side) and reqwest (upstream), bodies buffered | Per-route faults need whole requests; buffering keeps `duplicate` and `drop_response` simple. Streaming is not needed for API calls |
 | 2026-12-14 | `token`/`uuid`/`run` come from a per-run nonce, not the seed | Replays must not re-send identities the app already stored, or idempotency hides the bug |
 | 2026-12-13 | Single crate kept | No module has earned a split yet |
 

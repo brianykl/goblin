@@ -232,7 +232,11 @@ impl Runner {
             .filter(|p| p.kind == ProxyKind::Postgres)
             .map(|p| p.name.as_str())
             .collect();
-        if scn.steer.strategy != Strategy::Off && !pg_proxies.is_empty() && stats.steps == 0 {
+        if scn.steer.strategy != Strategy::Off
+            && !pg_proxies.is_empty()
+            && stats.steps == 0
+            && stats.http_requests == 0
+        {
             let open = self.engine.stats.open_conns.load(Ordering::Relaxed);
             let listen = self
                 .engine

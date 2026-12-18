@@ -1,7 +1,8 @@
 # goblin config for buggy-shop.
 #
 # Postgres runs in Docker on 127.0.0.1:54329 (compose.yml). The app connects to goblin
-# on 127.0.0.1:15432, and goblin forwards to Postgres.
+# on 127.0.0.1:15432, and goblin forwards to Postgres. The app calls the fake payment
+# provider (provider.py, port 8078) through goblin's http proxy on 127.0.0.1:15480.
 
 [app]
 base_url = "http://127.0.0.1:${SHOP_PORT:-8077}"
@@ -14,3 +15,9 @@ name = "postgres"
 kind = "postgres"
 listen = "127.0.0.1:15432"
 upstream = "127.0.0.1:54329"
+
+[[proxy]]
+name = "provider"
+kind = "http"
+listen = "127.0.0.1:15480"
+upstream = "127.0.0.1:8078"

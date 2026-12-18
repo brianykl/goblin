@@ -41,6 +41,9 @@ pub struct DbSummary {
     /// Scheduling decisions where several connections were waiting.
     pub contended: u64,
     pub faults: u64,
+    /// Requests through http proxies.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub http_requests: u64,
     /// Steering strategy the run used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<crate::config::Strategy>,
@@ -53,6 +56,10 @@ impl From<&Violation> for ViolationSummary {
             detail: v.detail.clone(),
         }
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Table names an invariant's SQL reads (after FROM / JOIN), lowercased, without schema.
@@ -122,6 +129,7 @@ pub fn build(scenario: &str, r: &RunResult, run_dir: &str, focus: &[String]) -> 
             statements: r.stats.steps,
             contended: r.stats.contended,
             faults: r.stats.faults,
+            http_requests: r.stats.http_requests,
             strategy: r.stats.strategy,
         },
         interleaving: interleaving(&r.history, 14, focus),
@@ -218,6 +226,19 @@ pub fn interleaving(history: &[Stamped], max: usize, focus: &[String]) -> Vec<St
                 line.push_str(&format!("  [fault: {f}]"));
             }
             lines.push(line);
+        } else if let Event::Http {
+            target,
+            request,
+            fault,
+            ..
+        } = &e.event
+        {
+            // Outbound calls are few and usually central to the story: always shown.
+            let mut line = format!("{target}: {request}");
+            if let Some(f) = fault {
+                line.push_str(&format!("  [fault: {f}]"));
+            }
+            lines.push(line);
         }
     }
     if lines.len() <= max {
@@ -272,12 +293,17 @@ pub fn render_human(r: &Report) -> String {
         let parts: Vec<String> = m.iter().map(|(st, n)| format!("{n}× {st}")).collect();
         s.push_str(&format!("  {k}: {}\n", parts.join(", ")));
     }
+    let http = if r.db.http_requests > 0 {
+        format!(", {} http requests", r.db.http_requests)
+    } else {
+        String::new()
+    };
     let strat =
         r.db.strategy
             .map(|s| format!(", {} steering", s.name()))
             .unwrap_or_default();
     s.push_str(&format!(
-        "  db: {} conns, {} statements, {} contended choices, {} faults{strat}\n",
+        "  db: {} conns, {} statements, {} contended choices, {} faults{strat}{http}\n",
         r.db.connections, r.db.statements, r.db.contended, r.db.faults
     ));
     if r.status == Status::InvariantViolated && !r.interleaving.is_empty() {
@@ -381,6 +407,19 @@ pub fn timeline(
                 }
                 l
             }
+            Event::Http {
+                target,
+                conn,
+                request,
+                fault,
+                ..
+            } => {
+                let mut l = format!("{:>6}    {target} c{conn}: {request}", e.t);
+                if let Some(f) = fault {
+                    l.push_str(&format!("   [FAULT {f}]"));
+                }
+                l
+            }
             Event::Invariant { name, ok, detail } => {
                 format!(
                     "{:>6}  invariant {name}: {}{}",
@@ -421,7 +460,8 @@ pub fn timeline(
         }
     }
     out.push_str(
-        "\nreading this: `db cN` lines are statements in the order the database received them. \
+        "\nreading this: `db cN` lines are statements in the order the database received them; \
+lines naming an http proxy are calls the app made through it. \
 \"chosen over\" marks where goblin picked one connection while others waited; a check-then-act race shows up as \
 two connections reading before either writes.\n",
     );

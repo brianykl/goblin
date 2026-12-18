@@ -39,6 +39,16 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fault: Option<String>,
     },
+    /// A request through an `http` proxy (an outbound call the app made).
+    Http {
+        target: String,
+        conn: u64,
+        seq: u64,
+        /// `METHOD /path`.
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fault: Option<String>,
+    },
     ReqStart {
         actor: String,
         inst: u32,

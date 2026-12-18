@@ -66,6 +66,8 @@ goblin doctor                      # ✓ app traffic: goblin has seen 2 connecti
 goblin run buy_race --runs 50
 goblin run buy_race_safe --runs 50       # the fixed endpoint passes
 goblin run double_charge --runs 20       # lost COMMIT ack + client retry = paid twice
+uv run provider.py &                     # fake payment provider, reached through goblin's http proxy
+goblin run checkout_retry --runs 30      # provider's reply lost or late + retry = charged twice
 goblin run buy_rush --runs 20            # then: goblin shrink <run dir it prints>
 ```
 
@@ -118,7 +120,7 @@ Full reference: [`docs/SCENARIOS.md`](docs/SCENARIOS.md).
 1. **Proxy.** goblin speaks just enough of the Postgres wire protocol to find statement boundaries (`Query`, `Parse/Bind/Execute/Sync`) and the server's `ReadyForQuery`.
 2. **Steer.** During a run, every statement is held until the scheduler releases it. Released statements run one at a time, so the database sees them in the order goblin chose. A lone statement waits up to `gather_ms` when another actor could still send a competing one. A statement blocked on a lock is detected (`stuck_ms`) and stops holding up the others.
 3. **Choose.** `defer_writes` releases waiting reads before waiting writes (and counts a `COMMIT` as a write only if its transaction wrote), so every transaction reads the old state: the interleaving behind oversells, lost updates and write skew. `random` picks any waiting connection, which reaches orders where a write must land between two reads. `auto` picks one per seed.
-4. **Fault.** Seeded latency and connection resets on any proxied dependency, plus **lost commit acknowledgements**: the `COMMIT` (or autocommit write) reaches Postgres but the app's connection is cut before the reply, so the app sees an error for work that actually happened.
+4. **Fault.** Seeded latency and connection resets on any proxied dependency, plus **lost commit acknowledgements**: the `COMMIT` (or autocommit write) reaches Postgres but the app's connection is cut before the reply, so the app sees an error for work that actually happened. For HTTP services the app calls, per-route rules inject errors, timeouts, late or dropped responses and duplicate delivery: the payment provider charged the card, but the app never heard back.
 5. **Check.** SQL invariants against the real database, and response-count checks on what clients observed.
 6. **Shrink.** Remove actors, instances, steps, faults and jitter while the same invariant still fails, then measure the minimal plan's reproduction rate.
 7. **Report.** A compact JSON summary (~300 tokens), with `history.jsonl`, `plan.json` and `result.json` saved under `runs/`.
@@ -152,7 +154,8 @@ goblin mcp                                          MCP server on stdio
 
 ## Limits (honest)
 
-- **Postgres only** for steering. Other TCP dependencies (Redis, HTTP mocks, queues) get latency and reset faults only.
+- **Postgres only** for steering (choosing order). HTTP services get per-route faults but are not reordered; other TCP dependencies (Redis, queues) get latency and resets only.
+- **Plain HTTP/1.1** for http proxies: no HTTPS to real third parties (use a local stub or sandbox), no HTTP/2, bodies are buffered.
 - **Plaintext only.** goblin refuses TLS from the app (`sslmode=disable` or `prefer`) and connects to the upstream without TLS. Local and CI stacks only.
 - **Races decided inside one process** (two threads sharing memory, no database round trip in between) are out of reach.
 - **Steering adds latency** (up to `gather_ms` per statement while others could compete). Don't point production traffic at it.
